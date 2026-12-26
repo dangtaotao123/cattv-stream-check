@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Check IPTV playlist endpoints from a GitHub Actions runner.
-
-Reads live/live.m3u and writes:
-  reports/status.csv
-  reports/summary.txt
-  live/live.checked.m3u  (only endpoints that passed the basic probe)
-
-This is a network reachability/HLS-structure check, NOT proof of stable playback
-or authorization. Results reflect the GitHub runner's network location.
-"""
+"""CatTV HLS checker v2: follow master playlists and verify a media segment."""
 from __future__ import annotations
 
 import csv
@@ -27,10 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 INPUT = Path(os.environ.get("PLAYLIST", ROOT / "live/live.m3u"))
 REPORT_DIR = ROOT / "reports"
 OUTPUT = ROOT / "live/live.checked.m3u"
-TIMEOUT = float(os.environ.get("TIMEOUT", "8"))
-WORKERS = int(os.environ.get("WORKERS", "8"))
-MAX_BYTES = 256 * 1024
-UA = "Mozilla/5.0 (compatible; CatTVStreamChecker/1.0)"
+TIMEOUT = float(os.environ.get("TIMEOUT", "10"))
+WORKERS = int(os.environ.get("WORKERS", "6"))
+MAX_PLAYLIST_BYTES = 512 * 1024
+MAX_MEDIA_BYTES = 64 * 1024
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"
 
 
 @dataclass
@@ -43,10 +35,9 @@ class Entry:
 
 def parse_playlist(path: Path) -> list[Entry]:
     if not path.exists():
-        raise SystemExit(f"找不到输入文件：{path}. 请先将播放列表上传为 live/live.m3u")
+        raise SystemExit(f"找不到输入文件：{path}（需要 live/live.m3u）")
     lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    entries: list[Entry] = []
-    current = None
+    entries, current = [], None
     for raw in lines:
         line = raw.strip()
         if line.startswith("#EXTINF"):
@@ -54,126 +45,229 @@ def parse_playlist(path: Path) -> list[Entry]:
         elif line and not line.startswith("#") and re.match(r"^https?://", line, re.I):
             if current:
                 name = current.rsplit(",", 1)[-1].strip() if "," in current else "未命名频道"
-                m = re.search(r'group-title="([^"]*)"', current)
-                entries.append(Entry(current, line, name, m.group(1) if m else ""))
+                match = re.search(r'group-title="([^"]*)"', current)
+                entries.append(Entry(current, line, name, match.group(1) if match else ""))
                 current = None
     return entries
 
 
-def fetch(url: str, max_bytes: int = MAX_BYTES) -> tuple[int, str, bytes]:
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*", "Connection": "close"})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
-        status = getattr(response, "status", 200)
-        ctype = response.headers.get("Content-Type", "")
-        data = response.read(max_bytes)
-        return status, ctype, data
+def request_bytes(url: str, limit: int) -> tuple[int, str, bytes, str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "*/*",
+            "Connection": "close",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+            return (
+                getattr(response, "status", 200),
+                response.headers.get("Content-Type", ""),
+                response.read(limit),
+                response.geturl(),
+            )
+    except urllib.error.HTTPError as exc:
+        # Preserve the actual HTTP code (403/404/410/429 etc.) for diagnosis.
+        raise HttpStatusError(exc.code, exc.reason) from exc
+
+
+class HttpStatusError(Exception):
+    def __init__(self, code: int, reason: object):
+        self.code = code
+        self.reason = str(reason)
+        super().__init__(f"HTTP {code} {self.reason}")
+
+
+def clean_error(exc: Exception) -> str:
+    if isinstance(exc, HttpStatusError):
+        return f"HTTP_{exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, socket.timeout):
+            return "TIMEOUT"
+        return type(reason).__name__.upper()
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "TIMEOUT"
+    if isinstance(exc, ConnectionResetError):
+        return "CONNECTION_RESET"
+    if isinstance(exc, ConnectionRefusedError):
+        return "CONNECTION_REFUSED"
+    return type(exc).__name__.upper()
+
+
+def classify_url(url: str) -> str:
+    path = urllib.parse.urlsplit(url).path.lower()
+    if path.endswith(".m3u8") or ".m3u8/" in path:
+        return "playlist"
+    return "unknown"
+
+
+def child_urls(text: str, base_url: str) -> tuple[list[str], list[str]]:
+    """Return variant-playlist URLs and media-segment URLs."""
+    variants, segments = [], []
+    lines = text.splitlines()
+    next_is_variant = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-STREAM-INF"):
+            next_is_variant = True
+        elif line.startswith("#"):
+            # URI= in I-frame/media tags may point to another playlist.
+            if line.startswith("#EXT-X-I-FRAME-STREAM-INF") or line.startswith("#EXT-X-MEDIA"):
+                m = re.search(r'URI="([^"]+)"', line)
+                if m:
+                    variants.append(urllib.parse.urljoin(base_url, m.group(1)))
+            continue
+        else:
+            resolved = urllib.parse.urljoin(base_url, line)
+            if next_is_variant:
+                variants.append(resolved)
+                next_is_variant = False
+            else:
+                segments.append(resolved)
+    return variants, segments
+
+
+def verify_hls(url: str, depth: int = 0) -> tuple[bool, str, int | str, int]:
+    """Return (segment_verified, detail, last_http_status, bytes_read)."""
+    if depth > 2:
+        return False, "NESTED_PLAYLIST_DEPTH_LIMIT", "", 0
+
+    code, ctype, body, final_url = request_bytes(url, MAX_PLAYLIST_BYTES)
+    text = body.decode("utf-8-sig", errors="replace")
+    if "#EXTM3U" not in text[:8192]:
+        return False, "HTTP_RESPONSE_NOT_HLS", code, len(body)
+
+    variants, segments = child_urls(text, final_url)
+
+    # A master playlist has variant playlists; test up to two alternatives.
+    for child in variants[:2]:
+        try:
+            ok, detail, child_code, nbytes = verify_hls(child, depth + 1)
+            if ok:
+                return True, "HLS_VARIANT_AND_SEGMENT_OK", child_code or code, nbytes
+        except Exception as exc:
+            last = clean_error(exc)
+            # Try the next variant before giving up.
+            continue
+
+    # A media playlist contains segment URLs. Test up to two in case the first
+    # segment has rolled off or is temporarily unavailable.
+    errors = []
+    for segment in segments[:2]:
+        try:
+            seg_code, _, seg_body, _ = request_bytes(segment, MAX_MEDIA_BYTES)
+            if seg_body:
+                return True, "HLS_SEGMENT_OK", seg_code, len(seg_body)
+            errors.append("EMPTY_SEGMENT")
+        except Exception as exc:
+            errors.append(clean_error(exc))
+
+    if variants:
+        detail = "VARIANT_UNVERIFIED"
+        if errors:
+            detail += ":" + ",".join(errors[:2])
+        return False, detail, code, len(body)
+    if segments:
+        detail = "SEGMENT_UNVERIFIED:" + (",".join(errors[:2]) if errors else "UNKNOWN")
+        return False, detail, code, len(body)
+    return False, "HLS_PLAYLIST_HAS_NO_MEDIA_URI", code, len(body)
 
 
 def probe(entry: Entry) -> dict:
     parsed = urllib.parse.urlsplit(entry.url)
     host = parsed.hostname or ""
-    started = time.monotonic()
-    result = {
-        "name": entry.name, "group": entry.group, "host": host,
-        "status": "FAIL", "detail": "", "http_status": "",
-        "playlist_ok": False, "segment_ok": False,
-        "elapsed_ms": 0, "url": entry.url,
+    start = time.monotonic()
+    row = {
+        "name": entry.name,
+        "group": entry.group,
+        "host": host,
+        "status": "FAIL",
+        "http_status": "",
+        "playlist_ok": False,
+        "segment_ok": False,
+        "elapsed_ms": 0,
+        "detail": "",
+        "url": entry.url,
     }
     try:
-        code, ctype, data = fetch(entry.url)
-        result["http_status"] = code
-        text = data.decode("utf-8", errors="replace")
-        looks_hls = "#EXTM3U" in text[:8192] or ".m3u8" in parsed.path.lower()
-        if looks_hls and "#EXTM3U" in text[:8192]:
-            result["playlist_ok"] = True
-            # Try one media segment or one nested playlist. A playlist URL that
-            # contains only comments/headers is not counted as playable.
-            candidates = []
-            for line in text.splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith("http://") or line.startswith("https://"):
-                    candidates.append(line)
-                elif not line.startswith("data:"):
-                    candidates.append(urllib.parse.urljoin(entry.url, line))
-                if len(candidates) >= 2:
-                    break
-            if candidates:
-                try:
-                    _, _, chunk = fetch(candidates[0], max_bytes=64 * 1024)
-                    result["segment_ok"] = bool(chunk)
-                except Exception as exc:
-                    result["detail"] = "playlist_ok; segment " + type(exc).__name__
-            if result["segment_ok"]:
-                result["status"] = "PASS"
-                result["detail"] = "HLS playlist and first media item reachable"
-            else:
-                result["status"] = "PARTIAL"
-                if not result["detail"]:
-                    result["detail"] = "HLS playlist reachable; no media item verified"
-        elif data:
-            # Non-HLS direct streams: a successful response with data is only
-            # a weak transport-level signal; do not call it a verified stream.
-            result["status"] = "PARTIAL"
-            result["detail"] = "HTTP response with data; not recognized as HLS"
+        # Most supplied sources are HLS. Verify HLS structure and follow children.
+        code, ctype, body, final_url = request_bytes(entry.url, MAX_PLAYLIST_BYTES)
+        row["http_status"] = code
+        text = body.decode("utf-8-sig", errors="replace")
+        if "#EXTM3U" in text[:8192]:
+            row["playlist_ok"] = True
+            variants, segments = child_urls(text, final_url)
+            # verify_hls re-fetches the playlist so that it can follow redirects
+            # and report nested playlist/segment status consistently.
+            try:
+                ok, detail, verified_code, _ = verify_hls(entry.url)
+                row["segment_ok"] = ok
+                row["status"] = "PASS" if ok else "PARTIAL"
+                row["detail"] = detail
+                if verified_code:
+                    row["http_status"] = verified_code
+            except Exception as exc:
+                row["status"] = "PARTIAL"
+                row["detail"] = "PLAYLIST_OK_CHILD_" + clean_error(exc)
+        elif body:
+            row["status"] = "PARTIAL"
+            row["detail"] = "HTTP_RESPONSE_NOT_HLS"
         else:
-            result["detail"] = "empty response"
-    except urllib.error.HTTPError as exc:
-        result["http_status"] = exc.code
-        result["detail"] = f"HTTP {exc.code}"
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        result["detail"] = type(reason).__name__
+            row["detail"] = "EMPTY_RESPONSE"
     except Exception as exc:
-        result["detail"] = type(exc).__name__
-    result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
-    return result
+        row["detail"] = clean_error(exc)
+        if isinstance(exc, HttpStatusError):
+            row["http_status"] = exc.code
+    row["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+    return row
 
 
 def main() -> None:
     entries = parse_playlist(INPUT)
     if not entries:
-        raise SystemExit("播放列表中没有识别到 #EXTINF + HTTP(S) 地址条目。")
+        raise SystemExit("未识别到 #EXTINF + HTTP(S) 地址。")
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 
     results = [None] * len(entries)
-    with ThreadPoolExecutor(max_workers=max(1, min(WORKERS, 16))) as pool:
-        futures = {pool.submit(probe, e): i for i, e in enumerate(entries)}
+    with ThreadPoolExecutor(max_workers=max(1, min(WORKERS, 12))) as pool:
+        futures = {pool.submit(probe, entry): i for i, entry in enumerate(entries)}
         for future in as_completed(futures):
             i = futures[future]
             results[i] = future.result()
             r = results[i]
-            # Do not print full URLs or query strings into public Actions logs.
             print(f"[{i+1}/{len(entries)}] {r['status']:<7} {r['name']} | {r['host']} | {r['detail']}")
 
+    fields = ["name", "group", "host", "status", "http_status", "playlist_ok",
+              "segment_ok", "elapsed_ms", "detail", "url"]
     with (REPORT_DIR / "status.csv").open("w", newline="", encoding="utf-8-sig") as f:
-        fields = ["name", "group", "host", "status", "http_status", "playlist_ok",
-                  "segment_ok", "elapsed_ms", "detail", "url"]
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         writer.writerows(results)
 
-    # Candidate contains only PASS entries. The original source is never overwritten.
+    # Candidate includes PASS only; original input is never modified.
     with OUTPUT.open("w", encoding="utf-8", newline="\n") as f:
         f.write("#EXTM3U\n")
         for entry, result in zip(entries, results):
             if result["status"] == "PASS":
                 f.write(entry.extinf + "\n" + entry.url + "\n")
 
-    counts = {key: sum(1 for r in results if r["status"] == key)
-              for key in ("PASS", "PARTIAL", "FAIL")}
+    counts = {s: sum(r["status"] == s for r in results) for s in ("PASS", "PARTIAL", "FAIL")}
     summary = (
         f"Total entries: {len(entries)}\n"
-        f"PASS (HLS playlist + first media item): {counts['PASS']}\n"
-        f"PARTIAL (endpoint responds, not fully verified): {counts['PARTIAL']}\n"
-        f"FAIL (runner could not verify): {counts['FAIL']}\n\n"
-        "Important: Results reflect the GitHub Actions runner's network location.\n"
-        "They do not prove playback from mainland China, your home network, or your VPS.\n"
-        "FAIL does not automatically mean the channel is dead; geo-blocking, rate limits,\n"
-        "temporary errors, referer requirements, and token expiry may affect results.\n"
-        "The original live.m3u was not modified. Review status.csv before using the candidate.\n"
+        f"PASS (HLS segment fetched): {counts['PASS']}\n"
+        f"PARTIAL (playlist responds, segment not verified): {counts['PARTIAL']}\n"
+        f"FAIL (playlist endpoint not verified): {counts['FAIL']}\n\n"
+        "This checks reachability from the GitHub Actions runner, not playback quality or stability.\n"
+        "A failed child segment can be caused by region restrictions, hotlink protection,\n"
+        "expired tokens, temporary errors, or an unsupported playlist format.\n"
+        "Inspect status.csv detail/http_status before removing any channel.\n"
+        "The original live/live.m3u is not modified.\n"
     )
     (REPORT_DIR / "summary.txt").write_text(summary, encoding="utf-8")
     print("\n" + summary)
