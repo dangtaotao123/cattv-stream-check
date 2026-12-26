@@ -1,0 +1,44 @@
+name: Check CatTV V3 test playlist
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "live/live.v3.test.m3u"
+      - "scripts/check_v3.py"
+      - ".github/workflows/check-v3.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check-v3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check V3 test playlist
+        run: python scripts/check_v3.py
+        env:
+          PLAYLIST: live/live.v3.test.m3u
+          TIMEOUT: "8"
+          WORKERS: "8"
+
+      - name: Upload V3-only reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cattv-v3-check-results
+          path: |
+            reports/v3/status.csv
+            reports/v3/summary.txt
+            live/live.v3.checked.m3u
+          if-no-files-found: error
+          retention-days: 14
