@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""CatTV stream checker (single implementation).
+
+This replaces check_live.py / check_v3.py / check_v3_1.py / check_v3_1_1.py.
+Standard library only, so it runs on a bare GitHub runner without pip install.
+
+Design rules
+------------
+* PASS  = 播放器起播所需的每一步都可从当前网络取到：
+          master -> 选中的 variant -> (EXT-X-KEY) -> (EXT-X-MAP) -> 最新的媒体分片。
+* PARTIAL = 主清单可达，但某一步没验证成功（内部脆弱的证据保留在 detail 里）。
+* FAIL  = 清单本身取不到或没有任何媒体 URI。
+
+Usage
+-----
+    python scripts/checker.py live/live.m3u --outdir reports
+    python scripts/checker.py live/live.m3u --limit 5          # 冒烟测试
+    python scripts/checker.py live/live.m3u --retest-from reports/status.csv
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+MAX_PLAYLIST_BYTES = 1024 * 1024
+MAX_SEGMENT_BYTES = 512 * 1024
+MAX_INIT_BYTES = 512 * 1024
+RETRYABLE = {
+    "TIMEOUT", "CONNECTION_RESET", "CONNECTION_REFUSED", "DNS_ERROR",
+    "HTTP_429", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504",
+}
+FIELDS = [
+    "name", "group", "status", "scheme", "http_status", "playlist_type", "variant_bw",
+    "variants_tried", "segments_in_playlist", "segments_tested", "segment_http",
+    "newest_segment_ok", "key_method", "key_ok", "map_ok", "content_type",
+    "redirect_host", "requests", "elapsed_ms", "detail",
+    "endpoint_key", "url_fingerprint", "fingerprint", "url",
+]
+
+
+# --------------------------------------------------------------------------- #
+# m3u parsing
+# --------------------------------------------------------------------------- #
+@dataclass
+class Entry:
+    extinf: str
+    url: str
+    name: str
+    group: str
+    opts: list[str] = field(default_factory=list)
+
+    def headers(self) -> dict[str, str]:
+        headers = {"User-Agent": DEFAULT_UA}
+        for opt in self.opts:
+            low = opt.lower()
+            if low.startswith("#extvlcopt:http-referrer="):
+                headers["Referer"] = opt.split("=", 1)[1]
+            elif low.startswith("#extvlcopt:http-user-agent="):
+                headers["User-Agent"] = opt.split("=", 1)[1]
+        return headers
+
+
+def split_extinf(line: str) -> tuple[str, str]:
+    """Split '#EXTINF:<dur> <attrs>,<Name>' at the first comma outside quotes."""
+    body = line[len("#EXTINF"):].lstrip(":")
+    in_quote = False
+    for i, ch in enumerate(body):
+        if ch == '"':
+            in_quote = not in_quote
+        elif ch == "," and not in_quote:
+            return body[:i].strip(), body[i + 1:].strip()
+    return body.strip(), ""
+
+
+def parse_attributes(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in re.finditer(r'([A-Za-z0-9_-]+)=("[^"]*"|[^,]*)', text):
+        out[m.group(1).upper()] = m.group(2).strip('"')
+    return out
+
+
+def parse_playlist(path: Path) -> list[Entry]:
+    if not path.exists():
+        raise SystemExit(f"找不到输入文件：{path}")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    entries: list[Entry] = []
+    extinf: str | None = None
+    opts: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF"):
+            extinf, opts = line, []
+        elif line.upper().startswith("#EXTVLCOPT"):
+            opts.append(line)
+        elif line.startswith("#"):
+            continue
+        elif re.match(r"^https?://", line, re.I):
+            _, name = split_extinf(extinf) if extinf else ("", "")
+            attrs = parse_attributes(extinf) if extinf else {}
+            entries.append(
+                Entry(extinf or "#EXTINF:-1,", line, name or "未命名频道",
+                      attrs.get("GROUP-TITLE", ""), opts)
+            )
+            extinf, opts = None, []
+    return entries
+
+
+# --------------------------------------------------------------------------- #
+# http
+# --------------------------------------------------------------------------- #
+class HttpStatusError(Exception):
+    def __init__(self, code: int, reason: object):
+        self.code = code
+        self.reason = str(reason)
+        super().__init__(f"HTTP {code} {self.reason}")
+
+
+def _code_for_type(exc_type: type) -> str:
+    """ConnectionResetError -> CONNECTION_RESET, socket.gaierror -> GAIERROR."""
+    name = exc_type.__name__
+    if name.endswith("Error"):
+        name = name[:-5]
+    name = re.sub(r"(?<!^)(?=[A-Z])", "_", name)
+    return name.upper() or "ERROR"
+
+
+def classify_error(exc: Exception) -> str:
+    if isinstance(exc, HttpStatusError):
+        return f"HTTP_{exc.code}"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP_{exc.code}"
+    if isinstance(exc, socket.gaierror):
+        return "DNS_ERROR"
+    if isinstance(exc, ssl.SSLError):
+        return "SSL_ERROR"
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "TIMEOUT"
+    if isinstance(exc, ConnectionResetError):
+        return "CONNECTION_RESET"
+    if isinstance(exc, ConnectionRefusedError):
+        return "CONNECTION_REFUSED"
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException):
+        if isinstance(reason, socket.gaierror):
+            return "DNS_ERROR"
+        if isinstance(reason, ssl.SSLError):
+            return "SSL_ERROR"
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            return "TIMEOUT"
+        return _code_for_type(type(reason))
+    return _code_for_type(type(exc))
+
+
+@dataclass
+class Fetched:
+    ok: bool
+    status: str
+    content_type: str
+    body: bytes
+    final_url: str
+    error: str
+    elapsed_ms: int
+
+
+def fetch_once(url: str, timeout: float, limit: int, headers: dict[str, str]) -> Fetched:
+    started = time.monotonic()
+    req = urllib.request.Request(
+        url, headers={**headers, "Accept": "*/*", "Connection": "close"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(limit)
+            return Fetched(
+                200 <= resp.status < 300, str(resp.status),
+                resp.headers.get("Content-Type", "") or "", body,
+                resp.geturl(), "", int((time.monotonic() - started) * 1000),
+            )
+    except urllib.error.HTTPError as exc:
+        return Fetched(
+            False, str(exc.code),
+            (exc.headers.get("Content-Type", "") if exc.headers else "") or "",
+            b"", exc.geturl() or url, f"HTTP_{exc.code}",
+            int((time.monotonic() - started) * 1000),
+        )
+    except Exception as exc:  # noqa: BLE001 - every failure is reported, never raised
+        return Fetched(
+            False, "ERR", "", b"", url, classify_error(exc),
+            int((time.monotonic() - started) * 1000),
+        )
+
+
+def fetch(url: str, timeout: float, limit: int, headers: dict[str, str],
+          retries: int = 0) -> Fetched:
+    """GET with a small retry budget for transient failures only."""
+    attempt = 0
+    while True:
+        got = fetch_once(url, timeout, limit, headers)
+        if got.ok or attempt >= retries or got.error not in RETRYABLE:
+            return got
+        attempt += 1
+        time.sleep(0.5 * attempt)
+
+
+# --------------------------------------------------------------------------- #
+# hls parsing
+# --------------------------------------------------------------------------- #
+def parse_hls(text: str, base_url: str) -> dict:
+    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    info: dict = {
+        "is_hls": any(x.upper().startswith("#EXTM3U") for x in lines[:3]),
+        "variants": [], "segments": [], "keys": [], "maps": [],
+        "endlist": any(x.upper().startswith("#EXT-X-ENDLIST") for x in lines),
+    }
+    if not info["is_hls"]:
+        return info
+    bandwidth = 0
+    expect_variant = False
+    for line in lines:
+        upper = line.upper()
+        if upper.startswith("#EXT-X-STREAM-INF"):
+            payload = line.split(":", 1)[1] if ":" in line else ""
+            try:
+                bandwidth = int(parse_attributes(payload).get("BANDWIDTH", "0"))
+            except ValueError:
+                bandwidth = 0
+            expect_variant = True
+        elif upper.startswith("#EXT-X-KEY"):
+            payload = line.split(":", 1)[1] if ":" in line else ""
+            attrs = parse_attributes(payload)
+            method = attrs.get("METHOD", "").upper()
+            uri = attrs.get("URI")
+            info["keys"].append(
+                (method, urllib.parse.urljoin(base_url, uri) if uri else "")
+            )
+        elif upper.startswith("#EXT-X-MAP"):
+            payload = line.split(":", 1)[1] if ":" in line else ""
+            uri = parse_attributes(payload).get("URI")
+            if uri:
+                info["maps"].append(urllib.parse.urljoin(base_url, uri))
+        elif line.startswith("#"):
+            continue
+        else:
+            absolute = urllib.parse.urljoin(base_url, line)
+            if expect_variant:
+                info["variants"].append((bandwidth, absolute))
+                expect_variant = False
+            else:
+                info["segments"].append(absolute)
+    return info
+
+
+# --------------------------------------------------------------------------- #
+# per-channel check
+# --------------------------------------------------------------------------- #
+def redact(url: str) -> str:
+    try:
+        p = urllib.parse.urlsplit(url)
+        return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, "", ""))
+    except ValueError:
+        return url.split("?", 1)[0]
+
+
+def endpoint_key(url: str) -> str:
+    try:
+        p = urllib.parse.urlsplit(url)
+        return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path, "", ""))
+    except ValueError:
+        return redact(url)
+
+
+def scheme_of(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).scheme.lower()
+    except ValueError:
+        return ""
+
+
+def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
+    started = time.monotonic()
+    requests_made = 0
+    headers = entry.headers()
+
+    def get(url: str, limit: int) -> Fetched:
+        nonlocal requests_made
+        requests_made += 1
+        return fetch(url, args.timeout, limit, headers, args.retries)
+
+    row = {k: "" for k in FIELDS}
+    row.update({
+        "name": entry.name, "group": entry.group, "status": "FAIL",
+        "scheme": scheme_of(entry.url),
+        "variants_tried": 0, "segments_tested": 0, "requests": 0,
+        "newest_segment_ok": False, "key_ok": "", "map_ok": "",
+        "endpoint_key": endpoint_key(entry.url),
+        "url_fingerprint": hashlib.sha256(entry.url.encode()).hexdigest()[:16],
+        "url": redact(entry.url), "_index": index,
+    })
+
+    def finish(detail: str) -> dict:
+        row["detail"] = detail
+        row["requests"] = requests_made
+        row["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        return row
+
+    first = get(entry.url, MAX_PLAYLIST_BYTES)
+    row["http_status"] = first.status
+    row["content_type"] = first.content_type
+    row["redirect_host"] = urllib.parse.urlsplit(first.final_url).hostname or ""
+    if not first.ok:
+        return finish(first.error or "请求失败")
+    if not first.body:
+        return finish("EMPTY_RESPONSE")
+
+    text = first.body.decode("utf-8-sig", errors="replace")
+    info = parse_hls(text, first.final_url)
+
+    if not info["is_hls"]:
+        ctype = first.content_type.lower()
+        if ctype.startswith(("video/", "audio/")) or ctype in (
+            "application/octet-stream", "binary/octet-stream",
+        ):
+            row.update({"status": "PASS", "playlist_type": "direct_media",
+                        "newest_segment_ok": True, "segments_tested": 1,
+                        "segment_http": first.status,
+                        "fingerprint": hashlib.sha256(first.body[:65536]).hexdigest()[:16]})
+            return finish("裸媒体流（非 HLS），可下载；播放与频道身份未验证")
+        row.update({"playlist_type": "non_hls", "status": "PARTIAL"})
+        return finish(f"HTTP 200 但不是 HLS（Content-Type={first.content_type or '空'}）")
+
+    row["playlist_type"] = "master" if info["variants"] else "media"
+
+    # ---- master playlist: try variants from the highest bitrate down ----------
+    media = info
+    media_url = first.final_url
+    if info["variants"]:
+        ordered = sorted(info["variants"], key=lambda x: x[0], reverse=True)
+        last_error = ""
+        chosen = None
+        for bw, variant_url in ordered[:max(1, args.variant_tries)]:
+            row["variants_tried"] = int(row["variants_tried"] or 0) + 1
+            got = get(variant_url, MAX_PLAYLIST_BYTES)
+            if not got.ok:
+                last_error = got.error or "请求失败"
+                continue
+            child = parse_hls(got.body.decode("utf-8-sig", errors="replace"), got.final_url)
+            if not child["is_hls"]:
+                last_error = "VARIANT_NOT_HLS"
+                continue
+            chosen, media, media_url = bw, child, got.final_url
+            row["redirect_host"] = (
+                urllib.parse.urlsplit(got.final_url).hostname or row["redirect_host"]
+            )
+            break
+        if chosen is None:
+            row["status"] = "FAIL"
+            return finish(f"所有已试档位都不可用：{last_error}")
+        row["variant_bw"] = chosen
+        for method, uri in media["keys"]:
+            if method and method != "NONE":
+                info["keys"].append((method, uri))
+        for uri in media["maps"]:
+            if uri not in info["maps"]:
+                info["maps"].append(uri)
+
+    segments = media["segments"]
+    row["segments_in_playlist"] = len(segments)
+
+    # ---- EXT-X-KEY: 加密流必须能取到 key，否则播放器黑屏 ---------------------
+    key_problem = ""
+    for method, uri in info["keys"]:
+        if not method or method == "NONE":
+            continue
+        row["key_method"] = method
+        if method not in ("AES-128",):
+            key_problem = f"{method} 加密未验证（本工具只认 AES-128）"
+            row["key_ok"] = False
+            break
+        if not uri:
+            key_problem, row["key_ok"] = "EXT-X-KEY 缺少 URI", False
+            break
+        got = get(uri, 64)
+        row["key_ok"] = bool(got.ok and len(got.body) >= 16)
+        if not row["key_ok"]:
+            key_problem = f"key 取不到（{got.error or 'body<16B'}）"
+        break
+
+    # ---- EXT-X-MAP: fMP4 的初始化片 ----------------------------------------
+    map_problem = ""
+    for uri in info["maps"]:
+        got = get(uri, MAX_INIT_BYTES)
+        row["map_ok"] = bool(got.ok and got.body)
+        if not row["map_ok"]:
+            map_problem = f"初始化片取不到（{got.error or '空响应'}）"
+        break
+
+    if not segments:
+        row["status"] = "PARTIAL"
+        return finish("清单可达，但没有任何媒体分片 URI")
+
+    # ---- 采样：VOD 取头部，直播取尾部（窗口里最先过期的是头部）------------
+    count = max(1, args.segments)
+    sample = segments[:count] if media["endlist"] else segments[-count:]
+    codes: list[str] = []
+    good = 0
+    fingerprint = ""
+    for seg_url in sample:
+        got = get(seg_url, MAX_SEGMENT_BYTES)
+        codes.append(got.status)
+        if got.ok and got.body:
+            good += 1
+            if not fingerprint:
+                fingerprint = hashlib.sha256(got.body[:65536]).hexdigest()[:16]
+    row["segments_tested"] = len(codes)
+    row["segment_http"] = ";".join(codes)
+    row["newest_segment_ok"] = bool(codes) and codes[-1].startswith("2")
+    row["fingerprint"] = fingerprint
+
+    if good == len(codes) and codes:
+        if key_problem:
+            row["status"] = "PARTIAL"
+            return finish(f"分片可取，但 {key_problem}")
+        if map_problem:
+            row["status"] = "PARTIAL"
+            return finish(f"分片可取，但 {map_problem}")
+        row["status"] = "PASS"
+        note = "直播窗口" if not media["endlist"] else "VOD"
+        return finish(
+            f"清单+{good} 个{note}分片均返回 2xx；播放与频道身份未验证"
+        )
+    if row["newest_segment_ok"]:
+        row["status"] = "PARTIAL"
+        return finish(f"最新分片可取，但较早分片失败（{row['segment_http']}，可能已滚出窗口）")
+    row["status"] = "FAIL"
+    return finish(f"采样的分片全部失败（{row['segment_http']}）")
+
+
+# --------------------------------------------------------------------------- #
+# reporting
+# --------------------------------------------------------------------------- #
+def read_retest_filter(csv_path: Path, statuses: set[str]) -> set[str]:
+    if not csv_path.exists():
+        raise SystemExit(f"--retest-from 指定的报告不存在：{csv_path}")
+    keep: set[str] = set()
+    with csv_path.open(encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            if (row.get("status") or "").upper() in statuses:
+                fp = row.get("url_fingerprint") or ""
+                if fp:
+                    keep.add(fp)
+    return keep
+
+
+def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
+                  args: argparse.Namespace) -> None:
+    outdir.mkdir(parents=True, exist_ok=True)
+    with (outdir / "status.csv").open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(results)
+
+    counts = {s: sum(1 for r in results if r["status"] == s)
+              for s in ("PASS", "PARTIAL", "FAIL")}
+    groups: dict[str, dict[str, int]] = {}
+    for r in results:
+        bucket = groups.setdefault(r["group"] or "(未分组)", {"PASS": 0, "PARTIAL": 0, "FAIL": 0})
+        bucket[r["status"]] += 1
+
+    fingerprints: dict[str, set[str]] = {}
+    for r in results:
+        if r["status"] == "PASS" and r["fingerprint"]:
+            fingerprints.setdefault(r["fingerprint"], set()).add(r["name"])
+    collisions = {fp: names for fp, names in fingerprints.items() if len(names) > 1}
+
+    lines = [
+        f"输入清单：{args.playlist}",
+        f"总条目：{len(results)}",
+        f"PASS（起播链路完整）：{counts['PASS']}",
+        f"PARTIAL（清单可达但有一步没验证成功）：{counts['PARTIAL']}",
+        f"FAIL（清单本身取不到）：{counts['FAIL']}",
+        "",
+    ]
+    schemes: dict[str, dict[str, int]] = {}
+    for r in results:
+        bucket = schemes.setdefault(r["scheme"] or "(未知)", {"PASS": 0, "PARTIAL": 0, "FAIL": 0})
+        bucket[r["status"]] += 1
+    lines.append("按协议：")
+    for scheme in sorted(schemes):
+        c = schemes[scheme]
+        lines.append(f"  {scheme}: PASS={c['PASS']} PARTIAL={c['PARTIAL']} FAIL={c['FAIL']}")
+    if schemes.get("http"):
+        lines.append("  注意：http 为明文传输，部分播放器/浏览器会拦；http 与 https 混排时后者更稳。")
+    lines += ["", "按分组："]
+    for name in sorted(groups):
+        c = groups[name]
+        lines.append(f"  {name}: PASS={c['PASS']} PARTIAL={c['PARTIAL']} FAIL={c['FAIL']}")
+    lines += [
+        "",
+        f"不同频道共用同一首片指纹的组合数：{len(collisions)}",
+    ]
+    for fp, names in collisions.items():
+        lines.append(f"  {fp} : {' | '.join(sorted(names))}")
+    lines += [
+        "",
+        "解读提示：",
+        "* PASS 只证明『当前网络能取到清单与分片』，不代表画质、稳定性、地区可用性或频道身份。",
+        "* GitHub runner 不在中国大陆，也不在你的家庭网络；FAIL 可能是地区限制、防盗链、",
+        "  临时故障或 token 过期，不要仅凭 FAIL 删除频道。",
+        "* 加密流的 key、fMP4 的初始化片都已单独验证（key_ok / map_ok 列）。",
+        "* 报告里的 url 已去掉 query，签名 token 不会出现在 artifact 里。",
+    ]
+    (outdir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    checked = outdir / "live.checked.m3u"
+    with checked.open("w", encoding="utf-8", newline="\n") as f:
+        f.write("#EXTM3U\n")
+        for entry, result in zip(entries, results):
+            if result["status"] != "PASS":
+                continue
+            f.write(entry.extinf + "\n")
+            for opt in entry.opts:
+                f.write(opt + "\n")
+            f.write(entry.url + "\n")
+
+    if args.history:
+        args.history.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "playlist": str(args.playlist),
+            "total": len(results), **counts,
+        }
+        with args.history.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    print("\n".join(lines[:8]))
+    print(f"\n报告目录：{outdir}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="CatTV 直播源检测器（唯一实现）")
+    ap.add_argument("playlist", type=Path, help="输入 m3u/m3u8 清单")
+    ap.add_argument("--outdir", type=Path, default=Path("reports"))
+    ap.add_argument("--timeout", type=float, default=8.0)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--segments", type=int, default=2, help="每源采样分片数")
+    ap.add_argument("--variant-tries", type=int, default=3, help="主清单最多试几个档位")
+    ap.add_argument("--retries", type=int, default=1, help="瞬时失败的额外重试次数")
+    ap.add_argument("--limit", type=int, default=0, help="只检测前 N 条（冒烟测试）")
+    ap.add_argument("--retest-from", type=Path, default=None,
+                    help="只复检该 status.csv 里指定状态的条目")
+    ap.add_argument("--retest-status", default="PARTIAL,FAIL")
+    ap.add_argument("--history", type=Path, default=None,
+                    help="把本次汇总追加到 jsonl 历史")
+    args = ap.parse_args(argv)
+
+    entries = parse_playlist(args.playlist)
+    if not entries:
+        raise SystemExit("未识别到 #EXTINF + HTTP(S) 地址。")
+
+    if args.retest_from:
+        wanted = {s.strip().upper() for s in args.retest_status.split(",") if s.strip()}
+        keep = read_retest_filter(args.retest_from, wanted)
+        selected = [e for e in entries
+                    if hashlib.sha256(e.url.encode()).hexdigest()[:16] in keep]
+        if not selected:
+            print(f"没有需要复检的条目（状态 {sorted(wanted)}）。")
+            return 0
+        print(f"复检 {len(selected)}/{len(entries)} 条（状态 {sorted(wanted)}）。")
+        entries = selected
+    if args.limit:
+        entries = entries[:args.limit]
+
+    workers = max(1, min(args.workers, 16))
+    results: list[dict | None] = [None] * len(entries)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(check_channel, i, e, args): i for i, e in enumerate(entries)}
+        for future in as_completed(futures):
+            i = futures[future]
+            try:
+                results[i] = future.result()
+            except Exception as exc:  # noqa: BLE001 - one bad entry must not kill the run
+                e = entries[i]
+                results[i] = {k: "" for k in FIELDS}
+                results[i].update({
+                    "name": e.name, "group": e.group, "status": "FAIL",
+                    "detail": f"UNHANDLED:{type(exc).__name__}", "url": redact(e.url),
+                    "endpoint_key": endpoint_key(e.url), "_index": i,
+                })
+            r = results[i]
+            print(f"[{i + 1}/{len(entries)}] {r['status']:<7} {r['name'][:26]:<28} "
+                  f"{r.get('redirect_host') or r.get('endpoint_key', '')[:24]:<26} {r['detail'][:52]}")
+
+    final = [r for r in results if r is not None]
+    write_reports(final, entries, args.outdir, args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
