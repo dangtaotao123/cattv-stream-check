@@ -51,7 +51,8 @@ FIELDS = [
     "variants_tried", "segments_in_playlist", "segments_tested", "segment_http",
     "newest_segment_ok", "key_method", "key_ok", "map_ok", "content_type",
     "redirect_host", "requests", "elapsed_ms", "detail",
-    "endpoint_key", "url_fingerprint", "fingerprint", "url",
+    "endpoint_key", "url_fingerprint", "fingerprint", "fp_shared_count",
+    "fp_suspect", "url",
 ]
 
 
@@ -469,9 +470,40 @@ def read_retest_filter(csv_path: Path, statuses: set[str]) -> set[str]:
     return keep
 
 
+def base_channel(name: str) -> str:
+    """'辽宁卫视（备用）' -> '辽宁卫视'，用来分辨『同频道主备』和『不同频道同一路流』。"""
+    return re.sub(r"\s*[（(]\s*备用\s*[)）]\s*$", "", (name or "").strip())
+
+
+def annotate_fingerprints(results: list[dict]) -> tuple[dict[str, list[str]], set[str]]:
+    """给每条 PASS 结果打『这一路流被多少频道共用』的标记。
+
+    返回 (共用组 {指纹: 频道名列表}, 疑似串流的指纹集合)。
+    疑似串流 = 同一段内容被『不同频道名』取到，通常是占位画面或同一路上游，
+    正常的主频道+备用频道不算。
+    """
+    seen: dict[str, set[str]] = {}
+    for r in results:
+        fp = r.get("fingerprint") or ""
+        if r.get("status") == "PASS" and fp:
+            seen.setdefault(fp, set()).add(r.get("name") or "")
+
+    collisions = {fp: sorted(names) for fp, names in seen.items() if len(names) > 1}
+    suspect = {fp for fp, names in collisions.items()
+               if len({base_channel(n) for n in names}) > 1}
+
+    for r in results:
+        fp = r.get("fingerprint") or ""
+        names = seen.get(fp, set())
+        r["fp_shared_count"] = len(names) if len(names) > 1 else ""
+        r["fp_suspect"] = "yes" if fp in suspect else ""
+    return collisions, suspect
+
+
 def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
                   args: argparse.Namespace) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
+    collisions, suspect = annotate_fingerprints(results)
     with (outdir / "status.csv").open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         writer.writeheader()
@@ -483,12 +515,6 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
     for r in results:
         bucket = groups.setdefault(r["group"] or "(未分组)", {"PASS": 0, "PARTIAL": 0, "FAIL": 0})
         bucket[r["status"]] += 1
-
-    fingerprints: dict[str, set[str]] = {}
-    for r in results:
-        if r["status"] == "PASS" and r["fingerprint"]:
-            fingerprints.setdefault(r["fingerprint"], set()).add(r["name"])
-    collisions = {fp: names for fp, names in fingerprints.items() if len(names) > 1}
 
     lines = [
         f"输入清单：{args.playlist}",
@@ -514,10 +540,13 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
         lines.append(f"  {name}: PASS={c['PASS']} PARTIAL={c['PARTIAL']} FAIL={c['FAIL']}")
     lines += [
         "",
-        f"不同频道共用同一首片指纹的组合数：{len(collisions)}",
+        f"不同频道共用同一首片指纹的组合数：{len(collisions)}"
+        + (f"（其中 {len(suspect)} 组是不同频道名命中同一段内容，见 fp_suspect 列）"
+           if suspect else ""),
     ]
     for fp, names in collisions.items():
-        lines.append(f"  {fp} : {' | '.join(sorted(names))}")
+        tag = "  ⚠ 不同频道名却吐同一段内容" if fp in suspect else "  （同频道主+备用，属正常）"
+        lines.append(f"  {fp} : {' | '.join(names)}{tag}")
     lines += [
         "",
         "解读提示：",
@@ -525,6 +554,8 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
         "* GitHub runner 不在中国大陆，也不在你的家庭网络；FAIL 可能是地区限制、防盗链、",
         "  临时故障或 token 过期，不要仅凭 FAIL 删除频道。",
         "* 加密流的 key、fMP4 的初始化片都已单独验证（key_ok / map_ok 列）。",
+        "* fp_shared_count>1 表示首片内容与别的频道完全相同；fp_suspect=yes 表示是",
+        "  不同频道名命中同一段内容，可能是占位画面或同一路上游，需人工抽查，不能当可用源。",
         "* 报告里的 url 已去掉 query，签名 token 不会出现在 artifact 里。",
     ]
     (outdir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
