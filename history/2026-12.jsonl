@@ -1,1 +1,1 @@
-{"date": "2026-12-28", "total": 131, "pass": 129, "partial": 0, "fail": 2, "failed": ["广东体育", "广东体育（备用）"], "partial_names": [], "shared_fp_groups": 20, "suspect_fp_groups": 11}
+{"date": "2026-12-28", "total": 99, "pass": 96, "unreliable": 2, "partial": 1, "fail": 0, "failed": [], "partial_names": ["固镇影视频道"], "unreliable_names": ["CCTV-Billiards (1080p)", "CCTV-5+ 体育赛事"], "shared_fp_groups": 13, "suspect_fp_groups": 3}
