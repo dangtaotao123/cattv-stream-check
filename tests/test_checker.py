@@ -8,6 +8,7 @@ wrong, so a regression shows up here instead of in a GitHub Actions artifact.
 from __future__ import annotations
 
 import csv
+import json
 import socket
 import subprocess
 import sys
@@ -183,6 +184,19 @@ class CheckerBehaviour(unittest.TestCase):
         self.assertTrue(all(r["scheme"] in ("http", "https") for r in self.rows))
         self.assertIn("scheme", self.rows[0].keys())
 
+    def test_fingerprint_columns_recorded(self):
+        for col in ("fp_shared_count", "fp_suspect"):
+            self.assertIn(col, self.rows[0].keys())
+
+    def test_two_names_on_one_stream_are_flagged_in_report(self):
+        """两个不同频道名取到同一段 /slider.m3u8，报告必须自带嫌疑标记。"""
+        row = self.by_name["直播滑窗_首片已过期"][0]
+        self.assertEqual(row["status"], "PASS", row["detail"])
+        self.assertGreaterEqual(int(row["fp_shared_count"]), 2)
+        self.assertEqual(row["fp_suspect"], "yes")
+        summary = (self.out / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn("不同频道名却吐同一段内容", summary)
+
     # -- cli extras -------------------------------------------------------- #
     def test_limit_option(self):
         out = self.root / "limited"
@@ -229,6 +243,102 @@ class ErrorCodes(unittest.TestCase):
         self.assertEqual(
             self.checker.classify_error(urllib.error.URLError(ConnectionRefusedError(111, "x"))),
             "CONNECTION_REFUSED")
+
+
+class FingerprintAnnotation(unittest.TestCase):
+    """fp_shared_count / fp_suspect：分得清『同频道主+备用』和『不同频道同一路流』。"""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(REPO / "scripts"))
+        import checker  # noqa: PLC0415 - 延迟导入，避免污染其它用例
+        cls.checker = checker
+
+    @staticmethod
+    def _rows():
+        return [
+            {"name": "辽宁卫视", "status": "PASS", "fingerprint": "aa"},
+            {"name": "辽宁卫视（备用）", "status": "PASS", "fingerprint": "aa"},
+            {"name": "山东卫视", "status": "PASS", "fingerprint": "bb"},
+            {"name": "江苏卫视", "status": "PASS", "fingerprint": "bb"},
+            {"name": "CCTV-1", "status": "PASS", "fingerprint": "cc"},
+            {"name": "取不到的源", "status": "FAIL", "fingerprint": ""},
+        ]
+
+    def test_same_channel_main_and_backup_is_normal(self):
+        rows = self._rows()
+        collisions, suspect = self.checker.annotate_fingerprints(rows)
+        self.assertEqual(rows[0]["fp_shared_count"], 2)
+        self.assertEqual(rows[0]["fp_suspect"], "")
+        self.assertNotIn("aa", suspect)
+
+    def test_different_channel_names_on_one_stream_are_suspicious(self):
+        rows = self._rows()
+        collisions, suspect = self.checker.annotate_fingerprints(rows)
+        self.assertEqual(rows[2]["fp_shared_count"], 2)
+        self.assertEqual(rows[2]["fp_suspect"], "yes")
+        self.assertIn("bb", suspect)
+        self.assertEqual(rows[4]["fp_shared_count"], "")
+        self.assertEqual(rows[5]["fp_suspect"], "")
+        self.assertEqual(sorted(collisions), ["aa", "bb"])
+
+
+class ArchiveHistory(unittest.TestCase):
+    """history/YYYY-MM.jsonl：一天一行，当天重跑覆盖，不堆重复记录。"""
+
+    @staticmethod
+    def _csv(path: Path) -> None:
+        rows = [
+            {"name": "A", "status": "PASS", "fingerprint": "x"},
+            {"name": "A（备用）", "status": "PASS", "fingerprint": "x"},
+            {"name": "B", "status": "FAIL", "fingerprint": ""},
+            {"name": "C", "status": "PARTIAL", "fingerprint": ""},
+        ]
+        with path.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["name", "status", "fingerprint"])
+            w.writeheader()
+            w.writerows(rows)
+
+    def _run(self, status_csv: Path, hist: Path, day: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(REPO / "scripts" / "archive_history.py"),
+             str(status_csv), "--history-dir", str(hist), "--date", day],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+
+    def test_same_day_rerun_keeps_one_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status = root / "status.csv"
+            self._csv(status)
+            hist = root / "history"
+            for _ in range(2):
+                proc = self._run(status, hist, "2026-03-01")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            lines = [ln for ln in (hist / "2026-03.jsonl").read_text(
+                encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual((rec["total"], rec["pass"], rec["partial"], rec["fail"]),
+                             (4, 2, 1, 1))
+            self.assertEqual(rec["failed"], ["B"])
+            self.assertEqual(rec["shared_fp_groups"], 1)
+            self.assertEqual(rec["suspect_fp_groups"], 0)  # A 与 A（备用）是同频道
+
+    def test_new_day_appends_a_second_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status = root / "status.csv"
+            self._csv(status)
+            hist = root / "history"
+            for day in ("2026-03-01", "2026-03-02"):
+                self.assertEqual(self._run(status, hist, day).returncode, 0)
+            lines = [ln for ln in (hist / "2026-03.jsonl").read_text(
+                encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2)
+            self.assertEqual([json.loads(ln)["date"] for ln in lines],
+                             ["2026-03-01", "2026-03-02"])
 
 
 class CompareReports(unittest.TestCase):
