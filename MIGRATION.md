@@ -45,7 +45,7 @@ README.md                                   # 重写，与新实现对齐
 | 4 | 四个版本都只记录 `has_key`，从不校验 key，加密流一律 PASS | 真去取 key（含 16 字节校验），取不到降为 PARTIAL，`key_ok` 入列 | `test_encrypted_stream_verifies_key`、`test_encrypted_stream_without_key_is_partial` |
 | 5 | 四个版本都不看 `EXT-X-MAP`，fMP4 初始化片 404 照样 PASS | 真去取初始化片，取不到降为 PARTIAL，`map_ok` 入列 | `test_fmp4_init_segment_is_verified` |
 | 6 | v2 把含 query 的完整 URL 写进 `status.csv`（签名 token 泄漏） | 所有报告 URL 脱敏；输出清单保留完整 URL 以保证能播 | `test_signed_token_never_reaches_reports` |
-| 7 | v3.1 用 `(name, group)` 回写候选清单，同名镜像一个 PASS 就全量放行 | 按源索引回写，只放行真正通过的那条 | `test_checked_playlist_keeps_only_the_passing_twin` |
+| 7 | v3.1 用 `(name, group)` 回写候选清单，同名镜像一个 PASS 就全量放行 | 按源索引回写，只放行真正通过的那条 | `test_checked_playlist_drops_streams_shared_by_other_channels` |
 | 8 | v3.1 排序靠 `(name, group)` 反查原始顺序（O(n²)，同名错序） | 每条自带 `_index`，按索引排 | `test_runs_clean_and_covers_every_entry`、`test_summary_counts_add_up` |
 | 9 | 空响应三版判定不一致（FAIL / PARTIAL / FAIL） | 统一为 FAIL + `EMPTY_RESPONSE` | `test_empty_response_fails` |
 | 10 | 每个源取两遍清单（v2 25 次请求 vs 其他 21 次） | 一次探测走到底，`requests` 列可核对 | 见 `status.csv` 的 `requests` 列 |
@@ -56,10 +56,12 @@ README.md                                   # 重写，与新实现对齐
 | 15 | 需要 Referer 的源没带请求头，被误判 FAIL | 解析 `#EXTVLCOPT:http-referrer` / `http-user-agent` | `test_referer_option_is_applied` |
 | 16 | 报告里看不出协议，117 条 http 明文源混在里面 | 新增 `scheme` 列，`summary.txt` 按协议拆分并提示明文风险 | `test_scheme_column_recorded` |
 | 17 | 换逻辑后没法判断"是新版更准还是新版更糟" | `compare_reports.py` 按指纹对齐两份报告，分出改善/退化/一致 | `test_buckets_improved_regressed_same` |
-| 18 | 指纹撞车只在 summary 里占一句话，CSV 里看不出哪条源有问题，也分不清"主+备用"和"不同频道同一路流" | 新增 `fp_shared_count` / `fp_suspect` 两列，可在 CSV 里直接筛出可疑源 | `test_different_channel_names_on_one_stream_are_suspicious`、`test_two_names_on_one_stream_are_flagged_in_report` |
+| 18 | 指纹撞车只在 summary 里占一句话，CSV 里看不出哪条源有问题，也分不清"主+备用"和"不同频道同一路流" | 新增 `fp_shared_count` / `fp_suspect` 两列，可在 CSV 里直接筛出可疑源 | `test_different_channel_names_on_one_stream_are_suspicious`、`test_two_names_on_one_stream_are_marked_unreliable` |
 | 19 | 没有时间线：单次 FAIL 分不清"源坏了"还是"这一下超时" | `daily-check.yml` 每天跑一次，`archive_history.py` 一天一行追加 `history/YYYY-MM.jsonl`（当天重跑覆盖，不堆重复） | `test_same_day_rerun_keeps_one_line`、`test_new_day_appends_a_second_line` |
 | 20 | 同一个频道的主用源和备用源是两个独立条目，播放器里显示成两个频道；m3u 本身没有"同频道多源自动切换"的语法 | 新增 `channel_key` 归并（只去结尾「备用」标记，不同频道名不合并）；输出 `live.channels.m3u`（每频道一条）与 `live.lines.txt`（TVBox `url1#url2` 多线路） | `test_backup_suffix_variants_collapse_to_one_key`、`test_different_channels_never_merge`、`test_merge_keeps_one_entry_per_channel_and_lists_all_urls` |
 | 21 | 有些源前几分钟是一路内容、过一会儿换成别的（换上游/轮播），只采样一次看不出来 | 新增 `--continuity-gap N`：N 秒后再取一次清单，媒体序号倒退或分片目录整段变化标 `stream_switch=yes`；另加 `seg_prefixes`、`discontinuities` 两个静态线索列 | `test_segment_prefix_and_media_sequence_helpers` |
+| 22 | 指纹撞车只写成一句告警：`fp_suspect=yes` 的源照样进订阅清单，"能下载"被当成"能看" | 新增 `UNRELIABLE` 状态与 `unreliable_reason` 列：同主机把首片相同的流喂给不同频道、且序号差 ≤5 时直接降级并不进任何清单；`tvg_id` 入列用于识别同一频道的中英文名 | `test_two_names_on_one_stream_are_marked_unreliable`、`test_fanout_with_close_sequence_is_unreliable` |
+| 23 | 降级判据过宽会误杀：中英文名（TVBS-Asia / TVBS亚洲）挂在两个 CDN、或目录按小时轮换但序号正常往前走 | 三条收窄：`tvg-id` 相同视为同一频道；跨主机不算扇出；只有序号**倒退**才判换上游 | `test_bilingual_names_sharing_tvg_id_are_the_same_channel`、`test_same_stream_on_two_hosts_is_not_unreliable`、`test_directory_rotation_with_forward_sequence_stays_pass` |
 
 ## 4. 决策记录
 
