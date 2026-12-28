@@ -1,1 +1,1 @@
-{"date": "2026-12-28", "total": 131, "pass": 129, "partial": 2, "fail": 0, "failed": [], "partial_names": ["西藏卫视（备用）", "上虞文化影视"], "shared_fp_groups": 13, "suspect_fp_groups": 4}
+{"date": "2026-12-28", "total": 131, "pass": 129, "partial": 0, "fail": 2, "failed": ["广东体育", "广东体育（备用）"], "partial_names": [], "shared_fp_groups": 20, "suspect_fp_groups": 11}
