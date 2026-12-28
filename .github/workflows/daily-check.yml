@@ -30,17 +30,20 @@ jobs:
       - name: Run checker
         run: |
           python scripts/checker.py live/live.m3u \
-            --outdir reports --timeout 8 --workers 8 --segments 2 --retries 1
+            --outdir reports --timeout 8 --workers 8 --segments 2 --retries 1 \
+            --continuity-gap 30
 
       - name: Archive history line
         run: python scripts/archive_history.py reports/status.csv --history-dir history
 
-      - name: Publish checked playlist（订阅源）
+      - name: Publish playlists（订阅源）
         run: |
           COUNT=$(python -c "import csv;rows=list(csv.DictReader(open('reports/status.csv',encoding='utf-8-sig')));print(sum(1 for r in rows if r['status']=='PASS'))")
           if [ "$COUNT" -gt 0 ]; then
-            cp reports/live.checked.m3u live/live.checked.m3u
-            echo "已更新 live/live.checked.m3u，PASS $COUNT 条"
+            cp reports/live.channels.m3u live/live.channels.m3u
+            cp reports/live.lines.txt    live/live.lines.txt
+            cp reports/live.checked.m3u  live/live.checked.m3u
+            echo "已更新 3 份订阅清单，PASS $COUNT 条"
           else
             echo "PASS=0，源站整体异常，保留上次的订阅清单不清空"
           fi
@@ -53,13 +56,15 @@ jobs:
             reports/status.csv
             reports/summary.txt
             reports/live.checked.m3u
+            reports/live.channels.m3u
+            reports/live.lines.txt
           retention-days: 30
 
       - name: Commit history
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add history live/live.checked.m3u
+          git add history live/live.checked.m3u live/live.channels.m3u live/live.lines.txt
           if git diff --staged --quiet; then
             echo "历史与订阅清单都无变化，跳过提交"
           else
