@@ -24,9 +24,11 @@ live/live.v3.test.m3u         # 历史产物
 ```
 scripts/checker.py                          # 合并后的唯一实现
 scripts/compare_reports.py                  # 新旧报告差异对比
+scripts/archive_history.py                  # 结果压成一行，按天归档 history/
 tests/fixture_server.py                     # 本地假流（不访问外网）
-tests/test_checker.py                       # 21 条回归用例
-.github/workflows/check-streams.yml         # 一个工作流，先测后检
+tests/test_checker.py                       # 30 条回归用例
+.github/workflows/check-streams.yml         # push / 手动：先测后检（只读）
+.github/workflows/daily-check.yml           # 每日定时：检测 + 提交一行历史
 README.md                                   # 重写，与新实现对齐
 .gitignore
 ```
@@ -54,17 +56,19 @@ README.md                                   # 重写，与新实现对齐
 | 15 | 需要 Referer 的源没带请求头，被误判 FAIL | 解析 `#EXTVLCOPT:http-referrer` / `http-user-agent` | `test_referer_option_is_applied` |
 | 16 | 报告里看不出协议，117 条 http 明文源混在里面 | 新增 `scheme` 列，`summary.txt` 按协议拆分并提示明文风险 | `test_scheme_column_recorded` |
 | 17 | 换逻辑后没法判断"是新版更准还是新版更糟" | `compare_reports.py` 按指纹对齐两份报告，分出改善/退化/一致 | `test_buckets_improved_regressed_same` |
+| 18 | 指纹撞车只在 summary 里占一句话，CSV 里看不出哪条源有问题，也分不清"主+备用"和"不同频道同一路流" | 新增 `fp_shared_count` / `fp_suspect` 两列，可在 CSV 里直接筛出可疑源 | `test_different_channel_names_on_one_stream_are_suspicious`、`test_two_names_on_one_stream_are_flagged_in_report` |
+| 19 | 没有时间线：单次 FAIL 分不清"源坏了"还是"这一下超时" | `daily-check.yml` 每天跑一次，`archive_history.py` 一天一行追加 `history/YYYY-MM.jsonl`（当天重跑覆盖，不堆重复） | `test_same_day_rerun_keeps_one_line`、`test_new_day_appends_a_second_line` |
 
 ## 4. 四件事的结论
 
 1. **`live-cn.m3u` 并入** → 已完成：它是 `live.m3u` 的真子集（缺 0 条），所以并入 = 删掉它，`live.m3u` 已是全集，131 条。工作流默认只跑 `live.m3u`。
 2. **历史清单删除** → 已完成：`live.checked.v2.m3u`、`live.v3.test.m3u` 一起删，`reports/` 与 `*.checked.m3u` 加进 `.gitignore`，以后产物只活在 artifact 里。
-3. **是否提交历史** → **已定：不提交。** 理由：即便攒了历史，也未必能据此定位问题，却要多开 `contents: write`、每次跑多一个 commit、还可能触发新的 workflow 运行——对主流程是负担。所以工作流只读，`--history` 仅保留为本地排查开关。真要趋势时再单开一个 `schedule` 周更 workflow。
+3. **是否提交历史** → **已定：不把完整报告塞进仓库；只保留一行/天的聚合时间线。** 最初结论是"完全不提交"，理由是不值得为它多开 `contents: write`。首次真实运行（131 条，130 PASS / 1 FAIL）之后改为折中方案：`daily-check.yml` 每天产出**一行**记录（约 200 字节，含失败名单与撞车组数），单独一个工作流提交，主检测工作流仍是只读。这样既有趋势，又不会让仓库被大文件刷屏。
 
-   | | 提交 `history/runs.jsonl` | 不提交（已采用） |
-   |---|---|---|
-   | 好处 | 有长趋势，能看出"某源这周崩了几次"；不依赖 artifact 30 天保留期 | 权限只需 `contents: read`；仓库不会被自动 commit 刷屏；不跟手工提交打架 |
-   | 代价 | 要开 `contents: write` + push；每次多一个 commit；易触发新 run（得写 `[skip ci]`） | 超过 30 天查不到历史；跨 run 对比要自己存 CSV |
+   | | 提交完整报告 | 一天一行（已采用） | 完全不提交（原方案） |
+   |---|---|---|---|
+   | 好处 | 可复现细节 | 有趋势、可定位连续失败；仓库几乎不增长；与主流程解耦 | 权限最省、零自动 commit |
+   | 代价 | 仓库膨胀、每次多提交、易触发新 run | 需 `contents: write`；每天一个 commit；跨 60 天无提交会被 GitHub 停用定时任务 | 超 30 天后查不到任何历史 |
 
 4. **加协议标记** → 已完成：`status.csv` 新增 `scheme` 列（你清单里 http 117 / https 14），`summary.txt` 会按协议拆分并提示"http 为明文传输，部分播放器会拦"。没有做自动降权排序——那属于你的选源策略，工具只负责如实标注。
 

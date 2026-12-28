@@ -14,10 +14,13 @@ python scripts/checker.py live/live.m3u --outdir reports
 ```
 scripts/checker.py            # 唯一的检测实现（v2 / v3 / v3.1 / v3.1.1 已合并到这里）
 scripts/compare_reports.py    # 新旧两份 status.csv 的差异对比
+scripts/archive_history.py    # 把一次结果压成一行，按天归档到 history/
 tests/fixture_server.py       # 本地假流服务，复刻各种失败现场
-tests/test_checker.py         # 21 条回归用例，不需要外网
-.github/workflows/check-streams.yml
+tests/test_checker.py         # 30 条回归用例，不需要外网
+.github/workflows/check-streams.yml        # push / 手动触发：先跑测试，再全量检测
+.github/workflows/daily-check.yml          # 每日定时：检测 + 归档 history/ 一行
 live/live.m3u                 # 唯一真源清单，人工维护（原 live-cn.m3u 已并入并删除）
+history/YYYY-MM.jsonl         # 每日结果时间线，一天一行（由 daily-check 提交）
 ```
 
 ## 判定规则
@@ -49,10 +52,17 @@ live/live.m3u                 # 唯一真源清单，人工维护（原 live-cn.
 
 `status.csv` 主要列：`status`、`scheme`（http/https，用于识别明文源）、`http_status`、`playlist_type`、
 `variant_bw`（选中档位码率）、`variants_tried`、`segments_tested`、`segment_http`（各分片状态码）、
-`newest_segment_ok`、`key_method`、`key_ok`、`map_ok`、`fingerprint`（首片指纹，用于发现"多频道同一份数据"）、
-`detail`（人话原因）、`url`（已脱敏）。
+`newest_segment_ok`、`key_method`、`key_ok`、`map_ok`、`fingerprint`（首片内容指纹）、
+`fp_shared_count` / `fp_suspect`（见下）、`detail`（人话原因）、`url`（已脱敏）。
 
-`summary.txt` 里除总数还会给**按协议**和**按分组**的拆分，http 明文源占比高时会单独提示。
+**怎么用指纹发现"假源"**：`fingerprint` 是首个分片的 sha256 前 16 位，内容相同才会撞。
+
+- `fp_shared_count>1`：这条流和另外 N 个频道取到了完全相同的首片。
+- `fp_suspect=yes`：撞车的里面**出现了不同频道名**（如"山东卫视"和"江苏卫视"返回同一段数据）。
+  正常的主频道+备用频道（`辽宁卫视` / `辽宁卫视（备用）`）不会被标，
+  被标的通常是某个 CDN 对任意频道都吐同一路流或占位画面——PASS 但内容不对，需要人工抽查。
+
+`summary.txt` 里除总数还会给**按协议**和**按分组**的拆分，撞车组会逐条列出并标注是否可疑；http 明文源占比高时会单独提示。
 
 ## 常用参数
 
@@ -64,7 +74,7 @@ live/live.m3u                 # 唯一真源清单，人工维护（原 live-cn.
 --retries 1          # 超时/连接类失败的额外重试次数
 --limit 50           # 只跑前 50 条，改逻辑后先这样冒烟
 --retest-from reports/status.csv   # 只复检上次 PARTIAL/FAIL 的条目（看新坏没坏）
---history history/runs.jsonl       # 仅本地留痕用，不要接进 workflow（决策见 MIGRATION 第 4 节）
+--history history/runs.jsonl       # 临时手动留痕；每日归档走 archive_history.py
 ```
 
 ## 改造后怎么核对"判定没变差"
@@ -92,8 +102,27 @@ python scripts/compare_reports.py old-status.csv reports-smoke/status.csv
 流程是**先跑 `tests/`，测试全绿才发起真实检测**——一个回归不会再产出误导性 artifact。
 跑完在 run 页面直接能看到汇总（已写进 Step Summary），完整报告在 artifact `stream-check-<run_number>`（保留 30 天）。
 
-要检测 `live/live-cn.m3u`，把 `playlist` 输入改成该路径即可。
+要检测别的清单，把 `playlist` 输入改成该路径即可（`live-cn.m3u` 已并入 `live.m3u`，不再单独维护）。
 只想看看上次失败的源有没有恢复：`retest` 填 `reports/status.csv`（或上次 artifact 里的那份）——注意本地路径要有这个文件。
+
+## 每日归档（时间线）
+
+第二个工作流 `Check streams (daily archive)` 每天 04:20 UTC（北京时间 12:20）跑一次全量，
+把结果压成**一天一行**追加到 `history/YYYY-MM.jsonl`，然后只提交这一个文件：
+
+```json
+{"date":"2026-12-28","total":131,"pass":130,"partial":0,"fail":1,
+ "failed":["广东体育（备用）"],"partial_names":[],
+ "shared_fp_groups":18,"suspect_fp_groups":12}
+```
+
+为什么是日更而不是周更：
+
+- 一级证据是**重复**：单次 FAIL 分不清"源坏了"还是"这一下被限流/超时"。同一条源连续 3 天 FAIL 才是真失效，周更只给 4 个样本/月，判定要等一个月。
+- 代价几乎为零：一次全量 131 条约 60 秒，公开仓库的 Actions 分钟数不计费；一行记录不到 200 字节，一年十几 KB。
+- 不想让历史影响主流程：归档独立成一个工作流，提交失败、权限变动都不影响 `push` 触发的那条检测线。
+
+改成周更只需把 cron 换成 `"20 4 * * 1"`（每周一）。注意：仓库连续 60 天无提交时 GitHub 会自动停用定时任务，需要到 Actions 页面手动 Enable。
 
 ## 已知局限
 
