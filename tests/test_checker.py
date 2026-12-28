@@ -341,6 +341,68 @@ class ArchiveHistory(unittest.TestCase):
                              ["2026-03-01", "2026-03-02"])
 
 
+class ChannelMerge(unittest.TestCase):
+    """频道归并：『（备用）』是同一频道的第二个源，不是第二个频道。"""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(REPO / "scripts"))
+        import checker  # noqa: PLC0415 - 延迟导入
+        cls.checker = checker
+
+    def test_backup_suffix_variants_collapse_to_one_key(self):
+        ck = self.checker.channel_key
+        self.assertEqual(ck("CCTV-3 综艺（备用）"), "CCTV-3 综艺")
+        self.assertEqual(ck("CCTV-3 综艺(备用)"), "CCTV-3 综艺")
+        self.assertEqual(ck("辽宁卫视【备用】"), "辽宁卫视")
+        self.assertEqual(ck("CCTV-3 综艺"), "CCTV-3 综艺")
+        self.assertEqual(ck("东方卫视-备用"), "东方卫视")
+
+    def test_different_channels_never_merge(self):
+        ck = self.checker.channel_key
+        self.assertNotEqual(ck("CCTV-3 综艺"), ck("CCTV-5 体育"))
+        # 只去结尾标记，不能把名字里的"备用"二字当频道名的一部分删掉
+        self.assertEqual(ck("备用频道"), "备用频道")
+
+    def test_merge_keeps_one_entry_per_channel_and_lists_all_urls(self):
+        def entry(name, url, group="央视"):
+            return self.checker.Entry(
+                extinf=f'#EXTINF:-1 tvg-id="t" group-title="{group}",{name}',
+                url=url, name=name, group=group)
+
+        entries = [
+            entry("CCTV-3 综艺", "http://a/3.m3u8"),
+            entry("CCTV-3 综艺（备用）", "https://b/3.m3u8"),
+            entry("CCTV-5 体育", "http://c/5.m3u8"),
+        ]
+        results = [
+            {"name": "CCTV-3 综艺", "channel_key": "CCTV-3 综艺", "group": "央视",
+             "status": "PASS", "scheme": "http", "elapsed_ms": 100, "_index": 0},
+            {"name": "CCTV-3 综艺（备用）", "channel_key": "CCTV-3 综艺", "group": "央视",
+             "status": "PASS", "scheme": "https", "elapsed_ms": 900, "_index": 1},
+            {"name": "CCTV-5 体育", "channel_key": "CCTV-5 体育", "group": "央视",
+             "status": "FAIL", "scheme": "http", "elapsed_ms": 100, "_index": 2},
+        ]
+        m3u, txt, channel_count = self.checker.merge_channels(results, entries)
+        self.assertEqual(channel_count, 1)                 # CCTV-5 没有 PASS 源，不进清单
+        uris = [ln for ln in m3u if ln.startswith("http")]
+        self.assertEqual(uris, ["https://b/3.m3u8"])       # https 优先当主用源
+        extinf = [ln for ln in m3u if ln.startswith("#EXTINF")]
+        self.assertEqual(len(extinf), 1)
+        self.assertTrue(extinf[0].endswith(",CCTV-3 综艺"))  # 频道名不带"（备用）"
+        self.assertIn("央视,#genre#", txt)
+        # 两条线路都在，https 那条排前面（主用源）
+        self.assertIn("CCTV-3 综艺,https://b/3.m3u8#http://a/3.m3u8", txt)
+
+    def test_segment_prefix_and_media_sequence_helpers(self):
+        self.assertEqual(self.checker.seg_prefix("http://h/a/b/seg1.ts"),
+                         self.checker.seg_prefix("http://h/a/b/seg2.ts"))
+        self.assertNotEqual(self.checker.seg_prefix("http://h/a/b/seg1.ts"),
+                            self.checker.seg_prefix("http://h/other/seg1.ts"))
+        self.assertEqual(self.checker.media_sequence_of("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n"), 42)
+        self.assertIsNone(self.checker.media_sequence_of("#EXTM3U\n"))
+
+
 class CompareReports(unittest.TestCase):
     """compare_reports.py 用来核对"新版是否把旧版判错过"。"""
 
