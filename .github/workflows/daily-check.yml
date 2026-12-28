@@ -1,0 +1,58 @@
+name: Check streams (daily archive)
+
+# 每天跑一遍全量检测，把结果压成一行追加到 history/YYYY-MM.jsonl。
+# 和 check-streams.yml（push 触发）分开，是为了让历史这条线坏了也不挡住代码改动。
+# 想改成周更只需把 cron 换成 "20 4 * * 1"（每周一 12:20 CST）。
+
+on:
+  schedule:
+    - cron: "20 4 * * *"   # UTC 04:20 = 北京时间 12:20，中午测比半夜更接近真实使用时段
+  workflow_dispatch:
+
+permissions:
+  contents: write          # 只为了提交 history/ 那一行
+
+concurrency:
+  group: daily-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run checker
+        run: |
+          python scripts/checker.py live/live.m3u \
+            --outdir reports --timeout 8 --workers 8 --segments 2 --retries 1
+
+      - name: Archive history line
+        run: python scripts/archive_history.py reports/status.csv --history-dir history
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-check-${{ github.run_number }}
+          path: |
+            reports/status.csv
+            reports/summary.txt
+            reports/live.checked.m3u
+          retention-days: 30
+
+      - name: Commit history
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history
+          if git diff --staged --quiet; then
+            echo "历史无变化，跳过提交"
+          else
+            git commit -m "chore: 记录 $(date -u +%F) 检测结果"
+            git push
+          fi
