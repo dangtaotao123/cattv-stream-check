@@ -39,7 +39,7 @@ jobs:
 
       - name: Publish playlists（订阅源）
         run: |
-          COUNT=$(python -c "import csv;rows=list(csv.DictReader(open('reports/status.csv',encoding='utf-8-sig')));print(sum(1 for r in rows if r['status']=='PASS'))")
+          COUNT=$(python -c "import csv;rows=list(csv.DictReader(open('reports/status.csv',encoding='utf-8-sig')));print(sum(1 for r in rows if r['status']=='PASS' and r.get('excluded','')!='yes'))")
           if [ "$COUNT" -gt 0 ]; then
             cp reports/live.channels.m3u live/live.channels.m3u
             cp reports/live.lines.txt    live/live.lines.txt

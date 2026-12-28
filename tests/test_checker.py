@@ -551,5 +551,101 @@ class CompareReports(unittest.TestCase):
         self.assertIn("HTTP_404", out)
 
 
+class AliasAndExclusions(unittest.TestCase):
+    """显式别名归并 + 黑名单/暂停：仍检测，但不进订阅。"""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(REPO / "scripts"))
+        import checker  # noqa: PLC0415
+        cls.checker = checker
+
+    def _write(self, root: Path, name: str, text: str) -> Path:
+        p = root / name
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_alias_maps_english_hd_to_canonical(self):
+        aliases = {"CGTN (1080p)": "CGTN"}
+        self.assertEqual(self.checker.channel_key("CGTN (1080p)", aliases), "CGTN")
+        # 备用后缀先剥离，再走别名
+        self.assertEqual(self.checker.channel_key("CGTN（备用）", aliases), "CGTN")
+        # 未登记的名字保持原样，不做模糊猜测
+        self.assertEqual(self.checker.channel_key("CGTN 法语", aliases), "CGTN 法语")
+
+    def test_name_map_strips_inline_comments(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(Path(d), "aliases.txt",
+                            "# 注释\nCGTN (1080p)=CGTN  # 行尾注释\n")
+            m = self.checker.load_name_map(p)
+        self.assertEqual(m, {"CGTN (1080p)": "CGTN"})
+
+    def test_exclusion_host_url_name_and_inline_comment(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(Path(d), "blocklist.txt",
+                            "host:1.2.3.4:8080  # 整台主机\n"
+                            "url:http://5.6.7.8/live/a.m3u8\n")
+            rules = self.checker.load_exclusions(p)
+        self.assertTrue(rules.match("http://1.2.3.4:8080/x.m3u8", [])
+                        .startswith("host:"))
+        # query 变化不影响 url 精确匹配
+        self.assertTrue(rules.match(
+            "http://5.6.7.8/live/a.m3u8?auth=secret", []).startswith("url:"))
+        # 同主机其它路径不被单条 url 规则误伤
+        self.assertEqual(rules.match("http://5.6.7.8/live/b.m3u8", []), "")
+
+    def test_paused_name_matches_canonical_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(Path(d), "paused.txt", "name:CCTV 怀旧剧场\n")
+            rules = self.checker.load_exclusions(p)
+        self.assertEqual(rules.match("http://x/y.m3u8", ["CCTV 怀旧剧场"]),
+                         "name:CCTV 怀旧剧场")
+
+    def test_excluded_sources_still_measured_but_not_published(self):
+        c = self.checker
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            playlist = self._write(root, "live.m3u",
+                                   "#EXTM3U\n"
+                                   "#EXTINF:-1 group-title=\"央视\",CCTV-A\n"
+                                   "http://h1/a.m3u8\n"
+                                   "#EXTINF:-1 group-title=\"央视\",CCTV-A（备用）\n"
+                                   "http://h1/a2.m3u8\n"
+                                   "#EXTINF:-1 group-title=\"央视\",CCTV-B\n"
+                                   "http://h2/b.m3u8\n"
+                                   "#EXTINF:-1 group-title=\"央视\",CCTV-C\n"
+                                   "http://h3/c.m3u8\n")
+            entries = c.parse_playlist(playlist)
+            aliases = c.load_name_map(
+                self._write(root, "aliases.txt", "CCTV-A（备用）=CCTV-A\n"))
+            rules = c.load_exclusions(
+                self._write(root, "blocklist.txt", "host:h1\n"))
+            rules = rules.merge(c.load_exclusions(
+                self._write(root, "paused.txt", "name:CCTV-B\n")))
+
+            results = []
+            for i, e in enumerate(entries):
+                results.append({
+                    "name": e.name,
+                    "channel_key": c.channel_key(e.name, aliases),
+                    "group": e.group,
+                    "status": "PASS",
+                    "url": e.url,
+                    "_index": i,
+                })
+            c.apply_exclusions(results, entries, rules, aliases)
+
+            # 仍在检测结果里（带排除标记），但不进订阅
+            self.assertEqual(sum(r["excluded"] == "yes" for r in results), 3)
+            m3u, txt, nch = c.merge_channels(results, entries)
+            self.assertEqual(nch, 1)
+            self.assertIn("CCTV-C", "\n".join(m3u))
+            self.assertNotIn("CCTV-A", "\n".join(m3u))
+            self.assertNotIn("CCTV-B", "\n".join(m3u))
+            # 被排除的 URL 不出现在 txt 多源列表
+            self.assertNotIn("h1/a.m3u8", "\n".join(txt))
+            self.assertNotIn("h2/b.m3u8", "\n".join(txt))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

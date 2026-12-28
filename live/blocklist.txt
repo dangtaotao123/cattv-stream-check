@@ -1,0 +1,35 @@
+# 手动黑名单：命中的源仍会每天检测、写进 status.csv（保留可观测性），
+# 但不会进入 live.channels.m3u / live.lines.txt / live.checked.m3u。
+#
+# 格式：
+#   host:域名或IP[:端口]   按 netloc 匹配（整台主机的源都排除）
+#   url:http(s)://主机/路径  按 scheme+host+path 精确匹配（忽略 query，可只拉黑单条）
+#
+# 恢复方法：删掉对应行即可，下一轮检测若恢复会自动重新进入订阅。
+# 依据：2026-12-28 深圳家宽（关闭代理）VLC 实测打不开 + 云机房检测复现。
+
+# 整台主机持续返回 503 / 连接失败（共 13 条）
+host:69.30.245.50            # CCTV-6 电影、CCTV-8 电视剧
+host:74.91.26.218:82         # CCTV-7、CCTV-8 备用、湖南卫视
+host:live.264788.xyz         # CCTV 文化精品备用（带时效 token，按主机排除）
+host:204.12.221.218:8181     # 山西卫视、安徽卫视备用
+
+# 主机整体抖动、但仍有用户人工验证可播的具体路径：
+# 不按整主机排除，只拉黑已确认失败的单条（忽略 query）。
+url:http://107.150.60.122/live/tjwshd.m3u8
+url:http://38.75.136.137:98/gslb/dsdqpub/tjtv5.m3u8
+
+# 198.204.228.26：CCTV-2、宁夏/新疆/辽宁/山东卫视、广西新闻等路径仍待验证；
+# CCTV-9 标清源实测略有卡顿，暂不作为主源。先按具体路径排除已知失败/低质源。
+url:http://198.204.228.26/live/cctv2hd.m3u8
+url:http://198.204.228.26/live/nxws.m3u8
+url:http://198.204.228.26/live/xjws.m3u8
+url:http://198.204.228.26/live/lnwshd.m3u8
+url:http://198.204.228.26/live/sdwshd.m3u8
+url:http://198.204.228.26/live/gxxw.m3u8
+url:http://198.204.228.26/live/cctv9md.m3u8
+
+# 192.151.150.154：CCTV-9 高清、湖南卫视已人工验证可播；
+# CCTV-2、云南卫视等其他路径仍按单条排除，避免整主机误伤。
+url:http://192.151.150.154/live/cctv2hd.m3u8
+url:http://192.151.150.154/live/ynwshd.m3u8

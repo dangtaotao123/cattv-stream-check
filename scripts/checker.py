@@ -55,6 +55,7 @@ FIELDS = [
     "requests", "elapsed_ms", "detail",
     "endpoint_key", "url_fingerprint", "fingerprint", "fp_shared_count",
     "fp_suspect", "unreliable_reason", "url",
+    "excluded", "exclude_reason",
 ]
 
 # 判「不可信」时，组内 media sequence 相差不超过这么多，说明是同一路流在扇出。
@@ -307,18 +308,128 @@ RE_BACKUP_SUFFIX = re.compile(
 RE_BACKUP_TAIL = re.compile(r"[\s\-_]+(备用|備用|backup|备线)$", re.IGNORECASE)
 
 
-def channel_key(name: str) -> str:
+def channel_key(name: str, aliases: dict | None = None) -> str:
     """把同一频道的多个源归到一起：'CCTV-3 综艺（备用）' -> 'CCTV-3 综艺'。
 
     只去掉结尾的『（备用）』这类标记，不动频道名本体——不同频道名绝不能合并，
-    否则会把一路错流包装成正常频道。
+    否则会把一路错流包装成正常频道。显式别名（如 CGTN 1080p 与 CGTN）在
+    aliases 里精确映射，不做模糊猜测。
     """
     out = (name or "").strip()
     prev = None
     while out and out != prev:
         prev = out
         out = RE_BACKUP_TAIL.sub("", RE_BACKUP_SUFFIX.sub("", out)).strip()
+    if aliases:
+        out = aliases.get(out, out)
     return out or (name or "").strip()
+
+
+def _strip_inline_comment(line: str) -> str:
+    """去掉行尾的『  # 注释』（要求 # 前有空白，避免误伤 URL 里的 fragment）。"""
+    return re.sub(r"\s+#.*$", "", line).strip()
+
+
+def load_name_map(path: Path | None) -> dict[str, str]:
+    """读『别名=规范名』映射。# 开头为注释，空行忽略；只做精确匹配。"""
+    mapping: dict[str, str] = {}
+    if not path or not path.exists():
+        return mapping
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = _strip_inline_comment(raw)
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        alias, canonical = line.split("=", 1)
+        alias, canonical = alias.strip(), canonical.strip()
+        if alias and canonical:
+            mapping[alias] = canonical
+    return mapping
+
+
+@dataclass
+class ExclusionRules:
+    """手动排除规则：仍检测、仍写 status.csv，但不进订阅清单。
+
+    host: 按 netloc（含端口）匹配；url: 按 scheme+host+path 匹配（忽略 query）；
+    name: 按归并后的频道名匹配（用于人工暂停）。
+    """
+
+    hosts: set[str] = field(default_factory=set)
+    urls: set[str] = field(default_factory=set)
+    names: set[str] = field(default_factory=set)
+
+    def match(self, url: str, keys: list[str]) -> str:
+        try:
+            p = urllib.parse.urlsplit(url or "")
+        except ValueError:
+            return ""
+        netloc = p.netloc.lower()
+        if netloc and netloc in self.hosts:
+            return f"host:{netloc}"
+        base = f"{p.scheme.lower()}://{netloc}{p.path}"
+        if base in self.urls:
+            return f"url:{base}"
+        for key in keys:
+            if key and key in self.names:
+                return f"name:{key}"
+        return ""
+
+    def merge(self, other: "ExclusionRules") -> "ExclusionRules":
+        return ExclusionRules(
+            self.hosts | other.hosts, self.urls | other.urls, self.names | other.names)
+
+
+def load_exclusions(path: Path | None) -> ExclusionRules:
+    """读黑名单/暂停名单。
+
+    每行可写 `host:xxx`、`url:xxx`、`name:xxx`；也支持裸写：
+    http(s):// 开头按 url，含点且无斜杠按 host，其余按 name。
+    """
+    rules = ExclusionRules()
+    if not path or not path.exists():
+        return rules
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = _strip_inline_comment(raw)
+        if not line or line.startswith("#"):
+            continue
+        kind, value = "", line
+        if ":" in line:
+            prefix, rest = line.split(":", 1)
+            if prefix.strip().lower() in ("host", "url", "name"):
+                kind, value = prefix.strip().lower(), rest.strip()
+        if not value:
+            continue
+        if kind == "host" or (not kind and "://" not in value and "/" not in value
+                              and " " not in value and "." in value):
+            rules.hosts.add(value.lower().rstrip("."))
+        elif kind == "url" or value.lower().startswith(("http://", "https://")):
+            try:
+                p = urllib.parse.urlsplit(value)
+                rules.urls.add(
+                    f"{p.scheme.lower()}://{p.netloc.lower()}{p.path}")
+            except ValueError:
+                rules.urls.add(value)
+        else:
+            rules.names.add(value)
+    return rules
+
+
+def apply_exclusions(results: list[dict], entries: list[Entry],
+                     rules: ExclusionRules, aliases: dict | None = None) -> None:
+    """给命中规则的结果打 excluded 标记（原地修改）。"""
+    for r in results:
+        idx = r.get("_index")
+        entry = entries[idx] if isinstance(idx, int) and 0 <= idx < len(entries) else None
+        url = (entry.url if entry else r.get("url", "")) or ""
+        raw_name = (entry.name if entry else r.get("name", "")) or ""
+        key = r.get("channel_key") or channel_key(raw_name, aliases)
+        reason = rules.match(url, [key, raw_name])
+        if reason:
+            r["excluded"] = "yes"
+            r["exclude_reason"] = reason
+        else:
+            r["excluded"] = ""
+            r["exclude_reason"] = ""
 
 
 def seg_prefix(url: str) -> str:
@@ -348,7 +459,7 @@ def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
 
     row = {k: "" for k in FIELDS}
     row.update({
-        "name": entry.name, "channel_key": channel_key(entry.name),
+        "name": entry.name, "channel_key": channel_key(entry.name, getattr(args, "aliases", None)),
         "tvg_id": (parse_attributes(entry.extinf).get("TVG-ID")
                    or parse_attributes(entry.extinf).get("TVG_ID") or "").strip(),
         "group": entry.group, "status": "FAIL",
@@ -716,7 +827,8 @@ def merge_channels(results: list[dict], entries: list[Entry]) -> tuple[list[str]
     channel_count = 0
 
     for ck in order:
-        passing = [r for r in buckets[ck] if r.get("status") == "PASS"]
+        passing = [r for r in buckets[ck]
+                   if r.get("status") == "PASS" and r.get("excluded") != "yes"]
         if not passing:
             continue
         passing.sort(key=rank_source)
@@ -759,6 +871,7 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
 
     counts = {s: sum(1 for r in results if r["status"] == s)
               for s in ("PASS", "UNRELIABLE", "PARTIAL", "FAIL")}
+    excluded = [r for r in results if r.get("excluded") == "yes"]
 
     m3u_lines, txt_lines, channel_count = merge_channels(results, entries)
     (outdir / "live.channels.m3u").write_text(
@@ -780,7 +893,8 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
         f"UNRELIABLE（链路通但内容不可信，不进订阅清单）：{counts['UNRELIABLE']}",
         f"PARTIAL（清单可达但有一步没验证成功）：{counts['PARTIAL']}",
         f"FAIL（清单本身取不到）：{counts['FAIL']}",
-        f"频道数（按名归并『（备用）』后）：{channel_count}",
+        f"手动排除（仍检测、不进订阅）：{len(excluded)}",
+        f"频道数（按名归并『（备用）』及显式别名后）：{channel_count}",
         "",
     ]
     schemes: dict[str, dict[str, int]] = {}
@@ -815,12 +929,17 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
         for r in results:
             if r["status"] == "UNRELIABLE":
                 lines.append(f"  {r['name']} : {r.get('unreliable_reason', '')}  [{r.get('url', '')}]")
+    if excluded:
+        lines += ["", f"手动排除（{len(excluded)} 条，仍检测但不进订阅）："]
+        for r in excluded:
+            lines.append(f"  {r['name']} : {r.get('exclude_reason', '')}  [{r.get('url', '')}]")
     lines += [
         "",
         "解读提示：",
         "* PASS 只证明『当前网络能取到清单与分片』，不代表画质、稳定性、地区可用性或频道身份。",
         "* UNRELIABLE 是『取得到但不能信』：不同频道扇出同一路流，或采样期间上游换掉。",
         "  这类源不会写进 live.checked.m3u / live.channels.m3u / live.lines.txt。",
+        "* 手动排除（黑名单/暂停）仍会检测并留在 status.csv，只是不进订阅；恢复后删对应规则即可。",
         "* GitHub runner 不在中国大陆，也不在你的家庭网络；FAIL 可能是地区限制、防盗链、",
         "  临时故障或 token 过期，不要仅凭 FAIL 删除频道。",
         "* 加密流的 key、fMP4 的初始化片都已单独验证（key_ok / map_ok 列）。",
@@ -834,7 +953,7 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
     with checked.open("w", encoding="utf-8", newline="\n") as f:
         f.write("#EXTM3U\n")
         for entry, result in zip(entries, results):
-            if result["status"] != "PASS":
+            if result["status"] != "PASS" or result.get("excluded") == "yes":
                 continue
             f.write(entry.extinf + "\n")
             for opt in entry.opts:
@@ -872,7 +991,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--retest-status", default="PARTIAL,FAIL")
     ap.add_argument("--history", type=Path, default=None,
                     help="把本次汇总追加到 jsonl 历史")
+    ap.add_argument("--aliases", type=Path, default=None,
+                    help="频道别名映射（默认读清单同目录 aliases.txt）")
+    ap.add_argument("--blocklist", type=Path, default=None,
+                    help="死源黑名单（默认读 blocklist.txt）")
+    ap.add_argument("--paused", type=Path, default=None,
+                    help="人工暂停发布名单（默认读 paused.txt）")
     args = ap.parse_args(argv)
+
+    def sidecar(arg: Path | None, filename: str) -> Path | None:
+        if arg:
+            return arg
+        cand = args.playlist.parent / filename
+        return cand if cand.exists() else None
+
+    args.aliases = load_name_map(sidecar(args.aliases, "aliases.txt"))
+    blocklist = load_exclusions(sidecar(args.blocklist, "blocklist.txt"))
+    paused = load_exclusions(sidecar(args.paused, "paused.txt"))
+    args.exclusions = blocklist.merge(paused)
 
     entries = parse_playlist(args.playlist)
     if not entries:
@@ -914,6 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
     final = [r for r in results if r is not None]
     if args.continuity_gap > 0:
         run_continuity_pass(final, entries, args)
+    apply_exclusions(final, entries, args.exclusions, args.aliases)
     write_reports(final, entries, args.outdir, args)
     return 0
 
