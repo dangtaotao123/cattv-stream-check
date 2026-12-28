@@ -5,5 +5,4 @@
 
 # CCTV 怀旧剧场：用户实测该频道应播《阳光下的法庭》，VLC 实际播放广告，
 # 疑似串台/错播。先暂停，待确认上游或找到正确源后删除本行。
-name:CCTV-Nostalgia Theater (1080p)
-name:CCTV怀旧剧场
+name:CCTV-怀旧剧场
