@@ -47,15 +47,18 @@ RETRYABLE = {
     "HTTP_429", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504",
 }
 FIELDS = [
-    "name", "channel_key", "group", "status", "scheme", "http_status", "playlist_type",
+    "name", "tvg_id", "channel_key", "group", "status", "scheme", "http_status", "playlist_type",
     "variant_bw", "variants_tried", "segments_in_playlist", "segments_tested",
     "segment_http", "newest_segment_ok", "key_method", "key_ok", "map_ok",
     "content_type", "redirect_host", "seg_prefixes", "discontinuities",
     "media_seq", "seq_delta", "stream_switch",
     "requests", "elapsed_ms", "detail",
     "endpoint_key", "url_fingerprint", "fingerprint", "fp_shared_count",
-    "fp_suspect", "url",
+    "fp_suspect", "unreliable_reason", "url",
 ]
+
+# 判「不可信」时，组内 media sequence 相差不超过这么多，说明是同一路流在扇出。
+FANOUT_SEQ_SPREAD = 5
 
 
 # --------------------------------------------------------------------------- #
@@ -346,6 +349,8 @@ def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
     row = {k: "" for k in FIELDS}
     row.update({
         "name": entry.name, "channel_key": channel_key(entry.name),
+        "tvg_id": (parse_attributes(entry.extinf).get("TVG-ID")
+                   or parse_attributes(entry.extinf).get("TVG_ID") or "").strip(),
         "group": entry.group, "status": "FAIL",
         "scheme": scheme_of(entry.url),
         "variants_tried": 0, "segments_tested": 0, "requests": 0,
@@ -567,29 +572,121 @@ def base_channel(name: str) -> str:
     return re.sub(r"\s*[（(]\s*备用\s*[)）]\s*$", "", (name or "").strip())
 
 
+def channel_identity(name: str) -> str:
+    """只用来判断『是不是同一个频道』：比 channel_key 再宽松一点（忽略空格/大小写）。
+
+    只影响串流判断，不参与输出名字——判重不能把两个不同频道当成一个。
+    """
+    return re.sub(r"\s+", "", channel_key(name)).lower()
+
+
+def identity_of(row: dict) -> str:
+    """频道的身份：优先用 tvg-id（同一频道的中英文名会共用它），没有才用名字。"""
+    tid = (row.get("tvg_id") or "").strip().lower()
+    return f"tvg:{tid}" if tid else f"name:{channel_identity(row.get('name') or '')}"
+
+
+def host_of_endpoint(row: dict) -> str:
+    for key in ("endpoint_key", "url", "_url"):
+        value = row.get(key) or ""
+        if not value:
+            continue
+        try:
+            host = urllib.parse.urlsplit(value).hostname
+        except ValueError:
+            continue
+        if host:
+            return host.lower()
+    return ""
+
+
 def annotate_fingerprints(results: list[dict]) -> tuple[dict[str, list[str]], set[str]]:
     """给每条 PASS 结果打『这一路流被多少频道共用』的标记。
 
     返回 (共用组 {指纹: 频道名列表}, 疑似串流的指纹集合)。
-    疑似串流 = 同一段内容被『不同频道名』取到，通常是占位画面或同一路上游，
-    正常的主频道+备用频道不算。
+    疑似串流 = 同一段内容被『不同频道』取到——正常的主频道+备用频道不算，
+    同一个频道的中英文名（tvg-id 相同）也不算。
     """
-    seen: dict[str, set[str]] = {}
+    groups: dict[str, list[dict]] = {}
     for r in results:
+        r.setdefault("fp_shared_count", "")
+        r.setdefault("fp_suspect", "")
+        r.setdefault("_fp_seq_spread", None)
+        r.setdefault("_fp_same_host_conflict", False)
         fp = r.get("fingerprint") or ""
         if r.get("status") == "PASS" and fp:
-            seen.setdefault(fp, set()).add(r.get("name") or "")
+            groups.setdefault(fp, []).append(r)
 
-    collisions = {fp: sorted(names) for fp, names in seen.items() if len(names) > 1}
-    suspect = {fp for fp, names in collisions.items()
-               if len({base_channel(n) for n in names}) > 1}
+    collisions = {fp: sorted({r.get("name") or "" for r in rows})
+                  for fp, rows in groups.items() if len(rows) > 1}
+    suspect: set[str] = set()
+    for fp, rows in groups.items():
+        if len({identity_of(r) for r in rows}) > 1:
+            suspect.add(fp)
 
-    for r in results:
-        fp = r.get("fingerprint") or ""
-        names = seen.get(fp, set())
-        r["fp_shared_count"] = len(names) if len(names) > 1 else ""
-        r["fp_suspect"] = "yes" if fp in suspect else ""
+    for fp, rows in groups.items():
+        names = {r.get("name") or "" for r in rows}
+        seq_values = []
+        for r in rows:
+            try:
+                seq_values.append(int(r.get("media_seq")))
+            except (TypeError, ValueError):
+                pass
+        spread = (max(seq_values) - min(seq_values)) if len(seq_values) > 1 else None
+        for r in rows:
+            me_id, me_host = identity_of(r), host_of_endpoint(r)
+            same_host_conflict = any(
+                other is not r
+                and identity_of(other) != me_id
+                and me_host
+                and host_of_endpoint(other) == me_host
+                for other in rows
+            )
+            r["fp_shared_count"] = len(names) if len(names) > 1 else ""
+            r["fp_suspect"] = "yes" if fp in suspect else ""
+            r["_fp_seq_spread"] = spread
+            r["_fp_same_host_conflict"] = same_host_conflict
     return collisions, suspect
+
+
+def mark_unreliable(results: list[dict]) -> int:
+    """PASS 只证明『当前网络取得到』，不证明『这就是这个频道』。
+
+    这里把两类「取得到但不能用」的源降级成 UNRELIABLE，任一命中即降级：
+
+    * 一址多名：**同一台主机**把首片完全相同的流喂给不同频道，且组内 media sequence
+      几乎一致——这是同一路流扇出的硬证据（不同主机的同名双语条目不算）。
+    * 换源：间隔采样发现 media sequence 倒退，说明上游被换掉了，播着播着会跳台。
+
+    UNRELIABLE 不进 live.checked.m3u / live.channels.m3u / live.lines.txt，
+    也不计入 PASS 数，避免把「能下载」错当成「能看」。
+    """
+    marked = 0
+    for r in results:
+        r.setdefault("unreliable_reason", "")
+        if r.get("status") != "PASS":
+            continue
+        reasons: list[str] = []
+        if r.get("fp_suspect") == "yes" and r.get("_fp_same_host_conflict"):
+            spread = r.get("_fp_seq_spread")
+            if isinstance(spread, int) and 0 <= spread <= FANOUT_SEQ_SPREAD:
+                reasons.append(
+                    f"同一主机把同一路流喂给多个频道名（首片相同、序号差 {spread}）")
+        if r.get("stream_switch") == "yes":
+            delta = r.get("seq_delta")
+            try:
+                delta_val = int(delta) if delta not in (None, "") else None
+            except (TypeError, ValueError):
+                delta_val = None
+            # 只有序号倒退才算「换了一路上游」：分片目录按小时轮换、序号正常往前走的
+            # 情况会误伤好源，那种只留 stream_switch=yes 当线索，不降级。
+            if delta_val is not None and delta_val < 0:
+                reasons.append(f"间隔采样发现上游切换（序号倒退 {delta_val}），播放中会跳台")
+        if reasons:
+            r["status"] = "UNRELIABLE"
+            r["unreliable_reason"] = "；".join(reasons)
+            marked += 1
+    return marked
 
 
 def rank_source(row: dict) -> tuple:
@@ -654,13 +751,14 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
                   args: argparse.Namespace) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     collisions, suspect = annotate_fingerprints(results)
+    unreliable = mark_unreliable(results)
     with (outdir / "status.csv").open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(results)
 
     counts = {s: sum(1 for r in results if r["status"] == s)
-              for s in ("PASS", "PARTIAL", "FAIL")}
+              for s in ("PASS", "UNRELIABLE", "PARTIAL", "FAIL")}
 
     m3u_lines, txt_lines, channel_count = merge_channels(results, entries)
     (outdir / "live.channels.m3u").write_text(
@@ -670,13 +768,16 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
 
     groups: dict[str, dict[str, int]] = {}
     for r in results:
-        bucket = groups.setdefault(r["group"] or "(未分组)", {"PASS": 0, "PARTIAL": 0, "FAIL": 0})
+        bucket = groups.setdefault(
+            r["group"] or "(未分组)",
+            {"PASS": 0, "UNRELIABLE": 0, "PARTIAL": 0, "FAIL": 0})
         bucket[r["status"]] += 1
 
     lines = [
         f"输入清单：{args.playlist}",
         f"总条目：{len(results)}",
         f"PASS（起播链路完整）：{counts['PASS']}",
+        f"UNRELIABLE（链路通但内容不可信，不进订阅清单）：{counts['UNRELIABLE']}",
         f"PARTIAL（清单可达但有一步没验证成功）：{counts['PARTIAL']}",
         f"FAIL（清单本身取不到）：{counts['FAIL']}",
         f"频道数（按名归并『（备用）』后）：{channel_count}",
@@ -684,18 +785,22 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
     ]
     schemes: dict[str, dict[str, int]] = {}
     for r in results:
-        bucket = schemes.setdefault(r["scheme"] or "(未知)", {"PASS": 0, "PARTIAL": 0, "FAIL": 0})
+        bucket = schemes.setdefault(
+            r["scheme"] or "(未知)",
+            {"PASS": 0, "UNRELIABLE": 0, "PARTIAL": 0, "FAIL": 0})
         bucket[r["status"]] += 1
     lines.append("按协议：")
     for scheme in sorted(schemes):
         c = schemes[scheme]
-        lines.append(f"  {scheme}: PASS={c['PASS']} PARTIAL={c['PARTIAL']} FAIL={c['FAIL']}")
+        lines.append(f"  {scheme}: PASS={c['PASS']} UNRELIABLE={c['UNRELIABLE']} "
+                     f"PARTIAL={c['PARTIAL']} FAIL={c['FAIL']}")
     if schemes.get("http"):
         lines.append("  注意：http 为明文传输，部分播放器/浏览器会拦；http 与 https 混排时后者更稳。")
     lines += ["", "按分组："]
     for name in sorted(groups):
         c = groups[name]
-        lines.append(f"  {name}: PASS={c['PASS']} PARTIAL={c['PARTIAL']} FAIL={c['FAIL']}")
+        lines.append(f"  {name}: PASS={c['PASS']} UNRELIABLE={c['UNRELIABLE']} "
+                     f"PARTIAL={c['PARTIAL']} FAIL={c['FAIL']}")
     lines += [
         "",
         f"不同频道共用同一首片指纹的组合数：{len(collisions)}"
@@ -705,15 +810,22 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
     for fp, names in collisions.items():
         tag = "  ⚠ 不同频道名却吐同一段内容" if fp in suspect else "  （同频道主+备用，属正常）"
         lines.append(f"  {fp} : {' | '.join(names)}{tag}")
+    if unreliable:
+        lines += ["", f"被判 UNRELIABLE 的源（{unreliable} 条，不进订阅清单）："]
+        for r in results:
+            if r["status"] == "UNRELIABLE":
+                lines.append(f"  {r['name']} : {r.get('unreliable_reason', '')}  [{r.get('url', '')}]")
     lines += [
         "",
         "解读提示：",
         "* PASS 只证明『当前网络能取到清单与分片』，不代表画质、稳定性、地区可用性或频道身份。",
+        "* UNRELIABLE 是『取得到但不能信』：不同频道扇出同一路流，或采样期间上游换掉。",
+        "  这类源不会写进 live.checked.m3u / live.channels.m3u / live.lines.txt。",
         "* GitHub runner 不在中国大陆，也不在你的家庭网络；FAIL 可能是地区限制、防盗链、",
         "  临时故障或 token 过期，不要仅凭 FAIL 删除频道。",
         "* 加密流的 key、fMP4 的初始化片都已单独验证（key_ok / map_ok 列）。",
         "* fp_shared_count>1 表示首片内容与别的频道完全相同；fp_suspect=yes 表示是",
-        "  不同频道名命中同一段内容，可能是占位画面或同一路上游，需人工抽查，不能当可用源。",
+        "  不同频道名命中同一段内容，可能是占位画面或同一路上游。",
         "* 报告里的 url 已去掉 query，签名 token 不会出现在 artifact 里。",
     ]
     (outdir / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
