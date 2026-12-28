@@ -98,6 +98,7 @@ history/YYYY-MM.jsonl         # 每日结果时间线，一天一行（由 daily
 `seg_prefixes`（采样分片落在几个主机/目录上，>1 说明清单里拼了不同上游）、
 `discontinuities`（`EXT-X-DISCONTINUITY` 个数，切流/插播的痕迹）、
 `media_seq` / `seq_delta` / `stream_switch`（`--continuity-gap` 开启时才有值）、
+`tvg_id`（清单里的台标 id，同一频道的中英文名常共用同一个 `tvg-id`，用来判「是不是同一频道」）、
 `fingerprint`（首片内容指纹）、`fp_shared_count` / `fp_suspect`（见下）、`unreliable_reason`（被降级的人话原因）、`detail`（人话原因）、`url`（已脱敏）。
 
 **怎么用指纹发现"假源"**：`fingerprint` 是首个分片的 sha256 前 16 位，内容相同才会撞。
