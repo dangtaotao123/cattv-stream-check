@@ -26,7 +26,7 @@ scripts/checker.py                          # 合并后的唯一实现
 scripts/compare_reports.py                  # 新旧报告差异对比
 scripts/archive_history.py                  # 结果压成一行，按天归档 history/
 tests/fixture_server.py                     # 本地假流（不访问外网）
-tests/test_checker.py                       # 30 条回归用例
+tests/test_checker.py                       # 34 条回归用例
 .github/workflows/check-streams.yml         # push / 手动：先测后检（只读）
 .github/workflows/daily-check.yml           # 每日定时：检测 + 提交一行历史
 README.md                                   # 重写，与新实现对齐
@@ -58,6 +58,8 @@ README.md                                   # 重写，与新实现对齐
 | 17 | 换逻辑后没法判断"是新版更准还是新版更糟" | `compare_reports.py` 按指纹对齐两份报告，分出改善/退化/一致 | `test_buckets_improved_regressed_same` |
 | 18 | 指纹撞车只在 summary 里占一句话，CSV 里看不出哪条源有问题，也分不清"主+备用"和"不同频道同一路流" | 新增 `fp_shared_count` / `fp_suspect` 两列，可在 CSV 里直接筛出可疑源 | `test_different_channel_names_on_one_stream_are_suspicious`、`test_two_names_on_one_stream_are_flagged_in_report` |
 | 19 | 没有时间线：单次 FAIL 分不清"源坏了"还是"这一下超时" | `daily-check.yml` 每天跑一次，`archive_history.py` 一天一行追加 `history/YYYY-MM.jsonl`（当天重跑覆盖，不堆重复） | `test_same_day_rerun_keeps_one_line`、`test_new_day_appends_a_second_line` |
+| 20 | 同一个频道的主用源和备用源是两个独立条目，播放器里显示成两个频道；m3u 本身没有"同频道多源自动切换"的语法 | 新增 `channel_key` 归并（只去结尾「备用」标记，不同频道名不合并）；输出 `live.channels.m3u`（每频道一条）与 `live.lines.txt`（TVBox `url1#url2` 多线路） | `test_backup_suffix_variants_collapse_to_one_key`、`test_different_channels_never_merge`、`test_merge_keeps_one_entry_per_channel_and_lists_all_urls` |
+| 21 | 有些源前几分钟是一路内容、过一会儿换成别的（换上游/轮播），只采样一次看不出来 | 新增 `--continuity-gap N`：N 秒后再取一次清单，媒体序号倒退或分片目录整段变化标 `stream_switch=yes`；另加 `seg_prefixes`、`discontinuities` 两个静态线索列 | `test_segment_prefix_and_media_sequence_helpers` |
 
 ## 4. 决策记录
 
@@ -72,12 +74,14 @@ README.md                                   # 重写，与新实现对齐
 
 4. **加协议标记** → 已完成：`status.csv` 新增 `scheme` 列（当前清单 http 117 / https 14），`summary.txt` 会按协议拆分并提示"http 为明文传输，部分播放器会拦"。没有做自动降权排序——排序属于选源策略，工具只负责如实标注。
 
-5. **订阅清单入库** → 已完成：筛过的清单每天覆盖写入 `live/live.checked.m3u` 并提交，对外给一个固定 raw 地址；`PASS=0`（源站整体异常）时保留旧文件不清空，避免订阅端变空。清单里的签名 URL 原样保留——去掉 query 就播不了。原来把 `*.checked.m3u` 全部忽略的做法只适合"产物只给人看"，不适合当订阅源。
+5. **订阅清单入库** → 已完成：每日任务把三份清单覆盖写入 `live/` 并提交——`live.channels.m3u`（每频道一条）、`live.lines.txt`（TVBox 多线路）、`live.checked.m3u`（全部 PASS 条目），对外给固定 raw 地址；`PASS=0`（源站整体异常）时保留旧文件不清空，避免订阅端变空。清单里的签名 URL 原样保留——去掉 query 就播不了。原来把 `*.checked.m3u` 全部忽略的做法只适合"产物只给人看"，不适合当订阅源。
+
+6. **频道归并与换流检测** → 已完成：`channel_key` 只归并同频道名的主备源（不同频道名永不合并，避免把一路错流包装成正常频道）；`--continuity-gap` 用于发现换上游。频道身份的最终判断仍需人看画面，工具只出线索，理由见 README「已知局限」。
 
 ## 5. 验证方式
 
 ```bash
-python -m unittest discover -s tests -v                      # 30 passed，纯本地
+python -m unittest discover -s tests -v                      # 34 passed，纯本地
 python scripts/checker.py live/live.m3u --limit 5 --outdir reports-smoke
 python scripts/compare_reports.py old-status.csv reports-smoke/status.csv
 ```

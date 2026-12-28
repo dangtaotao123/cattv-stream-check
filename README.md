@@ -13,16 +13,25 @@ python scripts/checker.py live/live.m3u --outdir reports
 
 ## 订阅地址
 
-播放器里直接填这两个之一（`raw.githubusercontent.com` 就是仓库文件的原始地址，不需要登录）：
+`raw.githubusercontent.com` 是仓库文件的原始地址，不需要登录，直接填进播放器：
 
 | 用途 | 地址 |
 |---|---|
-| **筛过的清单**（只含当天 PASS 的源，每天 12:20 后更新） | `https://raw.githubusercontent.com/dangtaotao123/cattv-stream-check/main/live/live.checked.m3u` |
-| 原始清单（全部 131 条，人工维护，含暂时取不到的源） | `https://raw.githubusercontent.com/dangtaotao123/cattv-stream-check/main/live/live.m3u` |
+| **TVBox / 影视仓**（一个频道挂多条线路，能切线路） | `https://raw.githubusercontent.com/dangtaotao123/cattv-stream-check/main/live/live.lines.txt` |
+| **通用播放器**（VLC / Kodi / TiviMate 等，每频道只留一条最好的源） | `https://raw.githubusercontent.com/dangtaotao123/cattv-stream-check/main/live/live.channels.m3u` |
+| 全部可用源（含「（备用）」条目，自己手选） | `https://raw.githubusercontent.com/dangtaotao123/cattv-stream-check/main/live/live.checked.m3u` |
+| 原始清单（131 条，人工维护，含暂时取不到的源） | `https://raw.githubusercontent.com/dangtaotao123/cattv-stream-check/main/live/live.m3u` |
+
+**频道为什么要归并**：m3u 里一条 URL 就是一个频道入口，标准格式没有「同一频道多源自动切换」这种语法。所以 `CCTV-3 综艺` 和 `CCTV-3 综艺（备用）` 在多数客户端会显示成两个频道。这里按频道名归并（去掉结尾的「（备用）/【备用】/-备用」）后输出两种形态：
+
+- `live.channels.m3u`：一个频道一条，选当天表现最好的源。配合每日重跑，等于用「每天重新选源」替代「播放中自动切换」。
+- `live.lines.txt`：TVBox 的 `频道名,url1#url2` 写法，一个频道挂所有 PASS 的源，客户端里能切线路，部分客户端支持线路失败自动切。
+
+只归并**同频道名**的条目；`CCTV-3 综艺` 和 `江苏卫视` 这类不同频道名永远不会合并——否则会把一路错流包装成一个正常频道（见下文 `fp_suspect`）。
 
 几点要知道：
 
-- `live.checked.m3u` 由 `daily-check` 每天生成并提交，**不要手改**，下次运行会覆盖；要增删频道改 `live/live.m3u`。
+- 三份清单都由 `daily-check` 每天生成并提交，**不要手改**，下次运行会覆盖；要增删频道改 `live/live.m3u`。
 - 如果某天 PASS 数为 0（源站整体异常），工作流会**保留上一次的清单不清空**，避免订阅端变空。
 - raw 地址有几分钟 CDN 缓存，`?v=日期` 可以绕过，但多数播放器会自己定时重取。
 - 清单里带 query 的签名 URL 会照原样保留（去掉了就播不了）；这类地址可能几小时到几天后过期，属于源站行为，不是检测出错。
@@ -34,11 +43,13 @@ scripts/checker.py            # 唯一的检测实现（v2 / v3 / v3.1 / v3.1.1 
 scripts/compare_reports.py    # 新旧两份 status.csv 的差异对比
 scripts/archive_history.py    # 把一次结果压成一行，按天归档到 history/
 tests/fixture_server.py       # 本地假流服务，复刻各种失败现场
-tests/test_checker.py         # 30 条回归用例，不需要外网
+tests/test_checker.py         # 34 条回归用例，不需要外网
 .github/workflows/check-streams.yml        # push / 手动触发：先跑测试，再全量检测
-.github/workflows/daily-check.yml          # 每日定时：检测 + 归档 history/ 一行
+.github/workflows/daily-check.yml          # 每日定时：检测 + 归档 history/ + 更新订阅清单
 live/live.m3u                 # 唯一真源清单，人工维护（原 live-cn.m3u 已并入并删除）
-live/live.checked.m3u         # 订阅源：只含当天 PASS 的源，由 daily-check 每天覆盖
+live/live.channels.m3u        # 订阅源：每频道一条，daily-check 每天覆盖
+live/live.lines.txt           # 订阅源：TVBox 多线路写法，daily-check 每天覆盖
+live/live.checked.m3u         # 订阅源：全部 PASS 条目（含备用），daily-check 每天覆盖
 history/YYYY-MM.jsonl         # 每日结果时间线，一天一行（由 daily-check 提交）
 ```
 
@@ -58,21 +69,28 @@ history/YYYY-MM.jsonl         # 每日结果时间线，一天一行（由 daily
 - **HTTP 200 但不是 HLS 一律 PARTIAL**，除非 Content-Type 明确是 `video/*` / `audio/*` / `application/octet-stream`。防盗链返回的 HTML 提示页因此不会被当成好源写进候选清单。
 - **报告里的 URL 去掉 query**，签名 token 不进 artifact；`live.checked.m3u` 里保留原始完整 URL，否则播不了。
 - 支持 `#EXTVLCOPT:http-referrer=` / `http-user-agent=`，需要 Referer 的授权源不会因为没带请求头被误判 FAIL。
+- **`channel_key` 把同频道的主备源归一**（去掉结尾「（备用）」），只用于输出层归并，判定仍逐条独立——所以「主源挂、备用源好」不会被平均成一个状态。
+- **`--continuity-gap N` 会在 N 秒后再取一次清单**，比对媒体序号与分片目录：序号倒退或目录整段变了就标 `stream_switch=yes`。用来发现「播几分钟后跳到别的台」这类换上游行为（默认关闭，开启后耗时明显增加）。
 
 ## 报告
 
-`--outdir` 下产出三样：
+`--outdir` 下产出这些：
 
 | 文件 | 内容 |
 |---|---|
 | `status.csv` | 每条源的判定。关键列见下 |
-| `summary.txt` | 总数、按分组统计、以及"多个频道共用同一首片指纹"的告警 |
+| `summary.txt` | 总数、按分组/协议统计、"多个频道共用同一首片指纹"的告警 |
 | `live.checked.m3u` | 只含 PASS 的候选清单，`#EXTINF` / `#EXTVLCOPT` 原样保留 |
+| `live.channels.m3u` | 按频道归并后每频道一条（选最好的源），可直接当订阅 |
+| `live.lines.txt` | TVBox 写法：`频道名,url1#url2`，一个频道挂多条线路 |
 
-`status.csv` 主要列：`status`、`scheme`（http/https，用于识别明文源）、`http_status`、`playlist_type`、
-`variant_bw`（选中档位码率）、`variants_tried`、`segments_tested`、`segment_http`（各分片状态码）、
-`newest_segment_ok`、`key_method`、`key_ok`、`map_ok`、`fingerprint`（首片内容指纹）、
-`fp_shared_count` / `fp_suspect`（见下）、`detail`（人话原因）、`url`（已脱敏）。
+`status.csv` 主要列：`status`、`channel_key`（归并后的频道名）、`scheme`（http/https，用于识别明文源）、
+`http_status`、`playlist_type`、`variant_bw`（选中档位码率）、`variants_tried`、`segments_tested`、
+`segment_http`（各分片状态码）、`newest_segment_ok`、`key_method`、`key_ok`、`map_ok`、
+`seg_prefixes`（采样分片落在几个主机/目录上，>1 说明清单里拼了不同上游）、
+`discontinuities`（`EXT-X-DISCONTINUITY` 个数，切流/插播的痕迹）、
+`media_seq` / `seq_delta` / `stream_switch`（`--continuity-gap` 开启时才有值）、
+`fingerprint`（首片内容指纹）、`fp_shared_count` / `fp_suspect`（见下）、`detail`（人话原因）、`url`（已脱敏）。
 
 **怎么用指纹发现"假源"**：`fingerprint` 是首个分片的 sha256 前 16 位，内容相同才会撞。
 
@@ -93,6 +111,7 @@ history/YYYY-MM.jsonl         # 每日结果时间线，一天一行（由 daily
 --retries 1          # 超时/连接类失败的额外重试次数
 --limit 50           # 只跑前 50 条，改逻辑后先这样冒烟
 --retest-from reports/status.csv   # 只复检上次 PARTIAL/FAIL 的条目（看新坏没坏）
+--continuity-gap 30  # 隔 30 秒再取一次清单，标记「播一会儿换台」的源（0=关闭）
 --history history/runs.jsonl       # 临时手动留痕；每日归档走 archive_history.py
 ```
 
@@ -127,7 +146,7 @@ python scripts/compare_reports.py old-status.csv reports-smoke/status.csv
 ## 每日归档（时间线）
 
 第二个工作流 `Check streams (daily archive)` 每天 04:20 UTC（北京时间 12:20）跑一次全量，
-把结果压成**一天一行**追加到 `history/YYYY-MM.jsonl`，然后只提交这一个文件：
+把结果压成**一天一行**追加到 `history/YYYY-MM.jsonl`，并更新 `live/` 下的三份订阅清单（`live.channels.m3u`、`live.lines.txt`、`live.checked.m3u`），只提交这几个文件：
 
 ```json
 {"date":"2026-12-28","total":131,"pass":130,"partial":0,"fail":1,
@@ -146,14 +165,15 @@ python scripts/compare_reports.py old-status.csv reports-smoke/status.csv
 ## 已知局限
 
 - Runner 不在中国大陆，也不在维护者自己的家庭网络或 VPS 上。FAIL 可能是地区限制、防盗链、临时故障或 token 过期。**不要仅凭 FAIL 删频道。**
-- 只验证"能否取到"，不解码、不全片播放，不证明画质、持续稳定性、频道身份。
-- 每源单点采样（默认 2 片），不覆盖长时间抖动；定时任务每跑一次也只代表那一个时间点。
+- 只验证"能否取到"，不解码、不全片播放，不证明画质、持续稳定性。
+- **频道身份无法自动验证。** 判断"这条流播的是不是 CCTV-3"需要看画面（台标/节目），本工具只做字节与协议层面的检查，不识别画面内容。能给的只是线索：`fp_suspect=yes`（不同频道名吐同一段内容）、`seg_prefixes>1`（一份清单里拼了不同上游）、`discontinuities>0`（有切流标记）、`stream_switch=yes`（隔一段时间再看已经换了源）。这些都需要人工扫一眼画面对齐，工具不能替人下结论。
+- 每源单点采样（默认 2 片），不覆盖长时间抖动；定时任务每跑一次也只代表那一个时间点。`--continuity-gap 30` 只能抓到几十秒尺度的换源，"播五分钟才跳台"这类要人工复看或另做长时观测。
 
 ## 维护约定
 
 1. **只有 `scripts/checker.py` 一个实现。** 要试新逻辑就加参数或分支，不要复制出 `checker_v4.py`——历史上四份实现的漂移正是 bug 的来源。
 2. **改判定逻辑先加测试。** 在 `tests/fixture_server.py` 里加一条路由复刻现场，在 `tests/test_checker.py` 里断言状态，`python -m unittest discover -s tests -v` 必须全绿。
-3. `live/live.m3u` 是唯一真源；`reports/` 属于产物，不要提交（见 `.gitignore`）。`live/live.checked.m3u` 是唯一例外——它是订阅地址指向的文件，由每日任务生成提交，不要手工编辑。
+3. `live/live.m3u` 是唯一真源；`reports/` 属于产物，不要提交（见 `.gitignore`）。`live/` 下三份订阅清单是例外——它们由每日任务生成提交，不要手工编辑。
 
 ## 合规
 
