@@ -480,25 +480,11 @@ def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
     row["discontinuities"] = len(re.findall(r"#EXT-X-DISCONTINUITY\b", media_text, re.IGNORECASE))
     seq_before = media_sequence_of(media_text)
     row["media_seq"] = "" if seq_before is None else seq_before
-
-    # ---- 可选：隔一段时间再取一次清单，看这路流有没有换掉 -------------------
-    # 有些源前几分钟是 A 台，过一会儿跳到 B 台（换上游/轮播）。同一个媒体序号应
-    # 单调前进；序号倒退、或者分片目录整段变了，就是换了源。
-    if args.continuity_gap > 0 and not media["endlist"] and segments:
-        prefixes_before = {seg_prefix(u) for u in segments}
-        time.sleep(args.continuity_gap)
-        again = get(media_url, MAX_PLAYLIST_BYTES)
-        if again.ok and again.body:
-            text2 = again.body.decode("utf-8-sig", errors="replace")
-            seq_after = media_sequence_of(text2)
-            if seq_before is not None and seq_after is not None:
-                row["seq_delta"] = seq_after - seq_before
-            info2 = parse_hls(text2, again.final_url)
-            changed = bool(info2["segments"]) and \
-                {seg_prefix(u) for u in info2["segments"]} != prefixes_before
-            backward = seq_before is not None and seq_after is not None and seq_after < seq_before
-            if changed or backward:
-                row["stream_switch"] = "yes"
+    # 留给第二遍（--continuity-gap）用：一次性等待，只复取 PASS 的直播源
+    row["_media_url"] = media_url
+    row["_seq"] = seq_before
+    row["_prefixes"] = {seg_prefix(u) for u in segments}
+    row["_live"] = not media["endlist"]
 
     if good == len(codes) and codes:
         if key_problem:
@@ -522,6 +508,47 @@ def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
 # --------------------------------------------------------------------------- #
 # reporting
 # --------------------------------------------------------------------------- #
+def run_continuity_pass(results: list[dict], entries: list[Entry],
+                        args: argparse.Namespace) -> None:
+    """等 gap 秒后，对 PASS 的直播源再取一次清单，看这路流有没有换掉。
+
+    只在最后统一等一次、并发复取，而不是每个源各睡 gap 秒——后者会让总时长
+    变成「批次数 × gap」（131 条源实测 1 分钟变 9 分钟），前者只多一个 gap。
+    """
+    candidates = [r for r in results
+                  if r.get("status") == "PASS" and r.get("_live")
+                  and r.get("_media_url") and r.get("_seq") is not None
+                  and r.get("_prefixes")]
+    if not candidates:
+        return
+
+    print(f"等待 {args.continuity_gap:.0f}s 后复取 {len(candidates)} 条直播清单…")
+
+    def probe(row: dict) -> None:
+        idx = row.get("_index")
+        headers = entries[idx].headers() if isinstance(idx, int) else {}
+        got = fetch(row["_media_url"], args.timeout, MAX_PLAYLIST_BYTES, headers, args.retries)
+        row["requests"] = int(row.get("requests") or 0) + 1
+        if not (got.ok and got.body):
+            return
+        text = got.body.decode("utf-8-sig", errors="replace")
+        seq_after = media_sequence_of(text)
+        before = row.get("_seq")
+        if before is not None and seq_after is not None:
+            row["seq_delta"] = seq_after - before
+        again = parse_hls(text, got.final_url)
+        if not again["segments"]:
+            return
+        backwards = (before is not None and seq_after is not None and seq_after < before)
+        if {seg_prefix(u) for u in again["segments"]} != row["_prefixes"] or backwards:
+            row["stream_switch"] = "yes"
+
+    time.sleep(args.continuity_gap)
+    workers = max(1, min(args.workers, 16))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(probe, candidates))
+
+
 def read_retest_filter(csv_path: Path, statuses: set[str]) -> set[str]:
     if not csv_path.exists():
         raise SystemExit(f"--retest-from 指定的报告不存在：{csv_path}")
@@ -773,6 +800,8 @@ def main(argv: list[str] | None = None) -> int:
                   f"{r.get('redirect_host') or r.get('endpoint_key', '')[:24]:<26} {r['detail'][:52]}")
 
     final = [r for r in results if r is not None]
+    if args.continuity_gap > 0:
+        run_continuity_pass(final, entries, args)
     write_reports(final, entries, args.outdir, args)
     return 0
 
