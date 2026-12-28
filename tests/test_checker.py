@@ -1,0 +1,270 @@
+"""Behaviour tests for scripts/checker.py.
+
+    python -m unittest discover -s tests -v
+
+Each case replays a failure mode that the old v2/v3/v3.1/v3.1.1 scripts got
+wrong, so a regression shows up here instead of in a GitHub Actions artifact.
+"""
+from __future__ import annotations
+
+import csv
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_server import FixtureServer  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+CHECKER = REPO / "scripts" / "checker.py"
+
+# name -> path on the fixture server
+CASES = [
+    ("主清单_低档已失效", "/master.m3u8"),
+    ("主清单_高档已失效", "/master-top-dead.m3u8"),
+    ("直播滑窗_首片已过期", "/slider.m3u8"),
+    ("AES加密_key可取", "/enc.m3u8"),
+    ("AES加密_key缺失", "/enc-missing-key.m3u8"),
+    ("fMP4_正常", "/cmaf.m3u8"),
+    ("fMP4_初始化片缺失", "/cmaf-missing-init.m3u8"),
+    ("所有档位都不可用", "/master-dead.m3u8"),
+    ("返回HTML非HLS", "/page.html"),
+    ("空响应", "/empty.m3u8"),
+    ("裸TS流", "/direct.ts?token=SECRET-TOKEN"),
+    ("清单404", "/missing.m3u8"),
+    ("同名频道", "/slider.m3u8"),
+    ("同名频道", "/missing.m3u8"),
+    ("需要Referer的分片", "/guarded.m3u8"),
+]
+
+
+def build_playlist(base: str, path: Path) -> None:
+    lines = ["#EXTM3U"]
+    for name, route in CASES:
+        lines.append(f'#EXTINF:-1 tvg-id="x,y" group-title="测试",{name}')
+        if route.startswith("/guarded"):
+            lines.append("#EXTVLCOPT:http-referrer=https://example.test/")
+        lines.append(base + route)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run_checker(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(CHECKER), *args],
+        cwd=REPO, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+
+
+class CheckerBehaviour(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = FixtureServer().__enter__()
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        cls.playlist = cls.root / "live.m3u"
+        build_playlist(cls.server.base, cls.playlist)
+        cls.out = cls.root / "reports"
+        cls.proc = run_checker(str(cls.playlist), "--outdir", str(cls.out),
+                               "--timeout", "5", "--retries", "0")
+        with (cls.out / "status.csv").open(encoding="utf-8-sig", newline="") as f:
+            cls.rows = list(csv.DictReader(f))
+        cls.by_name = {}
+        for row in cls.rows:
+            cls.by_name.setdefault(row["name"], []).append(row)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.__exit__()
+        cls.tmp.cleanup()
+
+    # -- plumbing ---------------------------------------------------------- #
+    def test_runs_clean_and_covers_every_entry(self):
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        self.assertEqual(len(self.rows), len(CASES))
+
+    def test_signed_token_never_reaches_reports(self):
+        """Reports must not carry signed query strings; the output playlist keeps them on purpose."""
+        for name in ("status.csv", "summary.txt"):
+            text = (self.out / name).read_text(encoding="utf-8", errors="replace")
+            self.assertNotIn("SECRET-TOKEN", text)
+            self.assertNotIn("token=", text)
+
+    # -- status decisions -------------------------------------------------- #
+    def test_master_skips_dead_low_variant(self):
+        row = self.by_name["主清单_低档已失效"][0]
+        self.assertEqual(row["status"], "PASS")
+        self.assertEqual(row["variant_bw"], "1927833")
+        self.assertEqual(row["variants_tried"], "1")
+
+    def test_master_falls_back_to_next_variant(self):
+        row = self.by_name["主清单_高档已失效"][0]
+        self.assertEqual(row["status"], "PASS", row["detail"])
+        self.assertEqual(row["variant_bw"], "232370")
+        self.assertEqual(row["variants_tried"], "2")
+
+    def test_live_window_samples_newest_segment(self):
+        row = self.by_name["直播滑窗_首片已过期"][0]
+        self.assertEqual(row["status"], "PASS", row["detail"])
+        self.assertEqual(row["segment_http"], "200;200")
+
+    def test_encrypted_stream_verifies_key(self):
+        row = self.by_name["AES加密_key可取"][0]
+        self.assertEqual(row["status"], "PASS", row["detail"])
+        self.assertEqual(row["key_method"], "AES-128")
+        self.assertEqual(row["key_ok"], "True")
+
+    def test_encrypted_stream_without_key_is_partial(self):
+        row = self.by_name["AES加密_key缺失"][0]
+        self.assertEqual(row["status"], "PARTIAL")
+        self.assertIn("key", row["detail"])
+
+    def test_fmp4_init_segment_is_verified(self):
+        ok = self.by_name["fMP4_正常"][0]
+        self.assertEqual(ok["status"], "PASS", ok["detail"])
+        self.assertEqual(ok["map_ok"], "True")
+        bad = self.by_name["fMP4_初始化片缺失"][0]
+        self.assertEqual(bad["status"], "PARTIAL")
+        self.assertIn("初始化片", bad["detail"])
+
+    def test_dead_master_fails(self):
+        row = self.by_name["所有档位都不可用"][0]
+        self.assertEqual(row["status"], "FAIL")
+        self.assertIn("所有已试档位", row["detail"])
+
+    def test_html_page_is_not_a_pass(self):
+        row = self.by_name["返回HTML非HLS"][0]
+        self.assertEqual(row["status"], "PARTIAL")
+        self.assertEqual(row["playlist_type"], "non_hls")
+
+    def test_empty_response_fails(self):
+        row = self.by_name["空响应"][0]
+        self.assertEqual(row["status"], "FAIL")
+        self.assertEqual(row["detail"], "EMPTY_RESPONSE")
+
+    def test_bare_transport_stream_passes_as_direct_media(self):
+        row = self.by_name["裸TS流"][0]
+        self.assertEqual(row["status"], "PASS")
+        self.assertEqual(row["playlist_type"], "direct_media")
+
+    def test_404_playlist_reports_http_code(self):
+        row = self.by_name["清单404"][0]
+        self.assertEqual(row["status"], "FAIL")
+        self.assertEqual(row["http_status"], "404")
+        self.assertEqual(row["detail"], "HTTP_404")
+
+    def test_referer_option_is_applied(self):
+        row = self.by_name["需要Referer的分片"][0]
+        self.assertEqual(row["status"], "PASS", row["detail"])
+
+    # -- output playlist --------------------------------------------------- #
+    def test_checked_playlist_keeps_only_the_passing_twin(self):
+        text = (self.out / "live.checked.m3u").read_text(encoding="utf-8")
+        self.assertEqual(text.count("同名频道"), 1, text)
+        self.assertIn(self.server.base + "/slider.m3u8", text)
+
+    def test_checked_playlist_matches_pass_count(self):
+        text = (self.out / "live.checked.m3u").read_text(encoding="utf-8")
+        uris = [ln for ln in text.splitlines() if ln.startswith("http")]
+        self.assertEqual(len(uris), sum(r["status"] == "PASS" for r in self.rows))
+
+    def test_summary_counts_add_up(self):
+        summary = (self.out / "summary.txt").read_text(encoding="utf-8")
+        total = len(self.rows)
+        self.assertIn(f"总条目：{total}", summary)
+        for status in ("PASS", "PARTIAL", "FAIL"):
+            counted = sum(r["status"] == status for r in self.rows)
+            self.assertIn(f"：{counted}", summary)
+
+    def test_scheme_column_recorded(self):
+        self.assertTrue(all(r["scheme"] in ("http", "https") for r in self.rows))
+        self.assertIn("scheme", self.rows[0].keys())
+
+    # -- cli extras -------------------------------------------------------- #
+    def test_limit_option(self):
+        out = self.root / "limited"
+        proc = run_checker(str(self.playlist), "--outdir", str(out),
+                           "--limit", "3", "--timeout", "5", "--retries", "0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with (out / "status.csv").open(encoding="utf-8-sig", newline="") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 3)
+
+    def test_retest_only_touches_failed_entries(self):
+        out = self.root / "retest"
+        proc = run_checker(str(self.playlist), "--outdir", str(out),
+                           "--retest-from", str(self.out / "status.csv"),
+                           "--retest-status", "FAIL",
+                           "--timeout", "5", "--retries", "0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with (out / "status.csv").open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        failed = sum(r["status"] == "FAIL" for r in self.rows)
+        self.assertEqual(len(rows), failed)
+
+
+class ErrorCodes(unittest.TestCase):
+    """detail 里的错误码必须是稳定可读的，且能被重试策略识别。"""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(REPO / "scripts"))
+        import checker  # noqa: PLC0415 - 延迟导入，避免污染其它用例
+        cls.checker = checker
+
+    def test_connection_reset_from_urlerror_is_normalised(self):
+        raw = urllib.error.URLError(ConnectionResetError(10054, "reset"))
+        self.assertEqual(self.checker.classify_error(raw), "CONNECTION_RESET")
+        self.assertIn("CONNECTION_RESET", self.checker.RETRYABLE)
+
+    def test_dns_and_timeout_codes(self):
+        self.assertEqual(
+            self.checker.classify_error(urllib.error.URLError(socket.gaierror(-2, "x"))), "DNS_ERROR")
+        self.assertEqual(
+            self.checker.classify_error(urllib.error.URLError(socket.timeout("t"))), "TIMEOUT")
+
+    def test_refused_is_mapped(self):
+        self.assertEqual(
+            self.checker.classify_error(urllib.error.URLError(ConnectionRefusedError(111, "x"))),
+            "CONNECTION_REFUSED")
+
+
+class CompareReports(unittest.TestCase):
+    """compare_reports.py 用来核对"新版是否把旧版判错过"。"""
+
+    def _write(self, path: Path, rows):
+        with path.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["name", "status", "detail", "url", "url_fingerprint"])
+            w.writeheader()
+            w.writerows(rows)
+
+    def test_buckets_improved_regressed_same(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old, new = root / "old.csv", root / "new.csv"
+            self._write(old, [
+                {"name": "A", "status": "FAIL", "detail": "", "url": "http://a", "url_fingerprint": "fa"},
+                {"name": "B", "status": "PASS", "detail": "", "url": "http://b", "url_fingerprint": "fb"},
+                {"name": "C", "status": "PASS", "detail": "", "url": "http://c", "url_fingerprint": "fc"},
+            ])
+            self._write(new, [
+                {"name": "A", "status": "PASS", "detail": "ok", "url": "http://a", "url_fingerprint": "fa"},
+                {"name": "B", "status": "FAIL", "detail": "HTTP_404", "url": "http://b", "url_fingerprint": "fb"},
+                {"name": "C", "status": "PASS", "detail": "ok", "url": "http://c", "url_fingerprint": "fc"},
+            ])
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "scripts" / "compare_reports.py"), str(old), str(new)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = proc.stdout
+        self.assertIn("改善（旧非PASS -> 新PASS）：1", out)
+        self.assertIn("退化（旧PASS -> 新非PASS）：1", out)
+        self.assertIn("一致：1", out)
+        self.assertIn("HTTP_404", out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
