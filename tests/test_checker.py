@@ -27,7 +27,7 @@ CHECKER = REPO / "scripts" / "checker.py"
 CASES = [
     ("主清单_低档已失效", "/master.m3u8"),
     ("主清单_高档已失效", "/master-top-dead.m3u8"),
-    ("直播滑窗_首片已过期", "/slider.m3u8"),
+    ("直播滑窗_首片已过期", "/slider-solo.m3u8"),
     ("AES加密_key可取", "/enc.m3u8"),
     ("AES加密_key缺失", "/enc-missing-key.m3u8"),
     ("fMP4_正常", "/cmaf.m3u8"),
@@ -40,13 +40,17 @@ CASES = [
     ("同名频道", "/slider.m3u8"),
     ("同名频道", "/missing.m3u8"),
     ("需要Referer的分片", "/guarded.m3u8"),
+    # 两个不同频道名挂在同一路流上：链路全通，但内容不可信
+    ("串流频道A", "/dup.m3u8"),
+    ("串流频道B", "/dup.m3u8"),
 ]
 
 
 def build_playlist(base: str, path: Path) -> None:
+    """每条用例一个独立 tvg-id：tvg-id 相同会被当成同一个频道，判重就不成立了。"""
     lines = ["#EXTM3U"]
-    for name, route in CASES:
-        lines.append(f'#EXTINF:-1 tvg-id="x,y" group-title="测试",{name}')
+    for i, (name, route) in enumerate(CASES):
+        lines.append(f'#EXTINF:-1 tvg-id="id{i},x" group-title="测试",{name}')
         if route.startswith("/guarded"):
             lines.append("#EXTVLCOPT:http-referrer=https://example.test/")
         lines.append(base + route)
@@ -162,10 +166,12 @@ class CheckerBehaviour(unittest.TestCase):
         self.assertEqual(row["status"], "PASS", row["detail"])
 
     # -- output playlist --------------------------------------------------- #
-    def test_checked_playlist_keeps_only_the_passing_twin(self):
+    def test_checked_playlist_drops_streams_shared_by_other_channels(self):
+        """一址多名（串流）的条目不能进订阅清单，宁可少一个频道也不给错画面。"""
         text = (self.out / "live.checked.m3u").read_text(encoding="utf-8")
-        self.assertEqual(text.count("同名频道"), 1, text)
-        self.assertIn(self.server.base + "/slider.m3u8", text)
+        self.assertNotIn("串流频道A", text, text)
+        self.assertNotIn("串流频道B", text, text)
+        self.assertIn(self.server.base + "/master.m3u8", text)
 
     def test_checked_playlist_matches_pass_count(self):
         text = (self.out / "live.checked.m3u").read_text(encoding="utf-8")
@@ -176,7 +182,7 @@ class CheckerBehaviour(unittest.TestCase):
         summary = (self.out / "summary.txt").read_text(encoding="utf-8")
         total = len(self.rows)
         self.assertIn(f"总条目：{total}", summary)
-        for status in ("PASS", "PARTIAL", "FAIL"):
+        for status in ("PASS", "UNRELIABLE", "PARTIAL", "FAIL"):
             counted = sum(r["status"] == status for r in self.rows)
             self.assertIn(f"：{counted}", summary)
 
@@ -185,17 +191,20 @@ class CheckerBehaviour(unittest.TestCase):
         self.assertIn("scheme", self.rows[0].keys())
 
     def test_fingerprint_columns_recorded(self):
-        for col in ("fp_shared_count", "fp_suspect"):
+        for col in ("fp_shared_count", "fp_suspect", "unreliable_reason"):
             self.assertIn(col, self.rows[0].keys())
 
-    def test_two_names_on_one_stream_are_flagged_in_report(self):
-        """两个不同频道名取到同一段 /slider.m3u8，报告必须自带嫌疑标记。"""
-        row = self.by_name["直播滑窗_首片已过期"][0]
-        self.assertEqual(row["status"], "PASS", row["detail"])
+    def test_two_names_on_one_stream_are_marked_unreliable(self):
+        """两个不同频道名取到同一段 /dup.m3u8：链路全通，但不能当可用源。"""
+        row = self.by_name["串流频道A"][0]
+        self.assertEqual(row["status"], "UNRELIABLE", row["detail"])
         self.assertGreaterEqual(int(row["fp_shared_count"]), 2)
         self.assertEqual(row["fp_suspect"], "yes")
+        self.assertIn("同一路流", row["unreliable_reason"])
+        self.assertEqual(self.by_name["串流频道B"][0]["status"], "UNRELIABLE")
         summary = (self.out / "summary.txt").read_text(encoding="utf-8")
         self.assertIn("不同频道名却吐同一段内容", summary)
+        self.assertIn("被判 UNRELIABLE", summary)
 
     # -- cli extras -------------------------------------------------------- #
     def test_limit_option(self):
@@ -283,6 +292,109 @@ class FingerprintAnnotation(unittest.TestCase):
         self.assertEqual(sorted(collisions), ["aa", "bb"])
 
 
+class UnreliableMarking(unittest.TestCase):
+    """UNRELIABLE：链路通但『不是这个频道』的源不能算 PASS，也不能进订阅清单。"""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(REPO / "scripts"))
+        import checker  # noqa: PLC0415 - 延迟导入
+        cls.checker = checker
+
+    def _mark(self, rows):
+        self.checker.annotate_fingerprints(rows)
+        self.checker.mark_unreliable(rows)
+        return rows
+
+    def test_same_channel_main_and_backup_stays_pass(self):
+        rows = self._mark([
+            {"name": "辽宁卫视", "status": "PASS", "fingerprint": "aa", "media_seq": 100,
+             "endpoint_key": "http://h1/a.m3u8"},
+            {"name": "辽宁卫视（备用）", "status": "PASS", "fingerprint": "aa", "media_seq": 100,
+             "endpoint_key": "http://h1/b.m3u8"},
+        ])
+        self.assertEqual([r["status"] for r in rows], ["PASS", "PASS"])
+        self.assertEqual(rows[0]["unreliable_reason"], "")
+
+    def test_fanout_with_close_sequence_is_unreliable(self):
+        """一台机器用同一路流喂多个频道名：同主机 + 序号几乎一致，就是扇出的硬证据。"""
+        rows = self._mark([
+            {"name": "江西卫视", "status": "PASS", "fingerprint": "bb", "media_seq": 35189,
+             "endpoint_key": "http://h1/gslb/zbdq5.m3u8"},
+            {"name": "四川卫视", "status": "PASS", "fingerprint": "bb", "media_seq": 35190,
+             "endpoint_key": "http://h1/gslb/zbdq5.m3u8?id=sc"},
+        ])
+        self.assertEqual([r["status"] for r in rows], ["UNRELIABLE", "UNRELIABLE"])
+        self.assertIn("序号差 1", rows[0]["unreliable_reason"])
+        self.assertIn("同一路流", rows[0]["unreliable_reason"])
+
+    def test_fanout_far_apart_sequence_is_not_unreliable(self):
+        """首片撞了但进度差很远：多半只是同一个开场画面，降级过头会误杀好源。"""
+        rows = self._mark([
+            {"name": "江西卫视", "status": "PASS", "fingerprint": "cc", "media_seq": 100,
+             "endpoint_key": "http://h1/a.m3u8"},
+            {"name": "四川卫视", "status": "PASS", "fingerprint": "cc", "media_seq": 9000,
+             "endpoint_key": "http://h1/b.m3u8"},
+        ])
+        self.assertEqual([r["status"] for r in rows], ["PASS", "PASS"])
+        self.assertEqual(rows[0]["fp_suspect"], "yes")     # 线索照记，但不降级
+        self.assertEqual(rows[0]["unreliable_reason"], "")
+
+    def test_same_stream_on_two_hosts_is_not_unreliable(self):
+        """同一个频道的中英文名挂在不同 CDN 上：不是串流，不能降级。"""
+        rows = self._mark([
+            {"name": "CCTV文化精品", "status": "PASS", "fingerprint": "ff", "media_seq": 35189,
+             "endpoint_key": "http://cdn-a/live/a.m3u8"},
+            {"name": "CCTV-Culture of Quality SD (1080p)", "status": "PASS", "fingerprint": "ff",
+             "media_seq": 35189, "endpoint_key": "http://cdn-b/live/b.m3u8"},
+        ])
+        self.assertEqual([r["status"] for r in rows], ["PASS", "PASS"])
+        self.assertEqual(rows[0]["fp_suspect"], "yes")
+
+    def test_bilingual_names_sharing_tvg_id_are_the_same_channel(self):
+        """tvg-id 相同就是同一个频道（TVBS-Asia / TVBS亚洲），不降级。"""
+        rows = self._mark([
+            {"name": "TVBS-Asia (1080p)", "status": "PASS", "fingerprint": "ab", "media_seq": 7,
+             "tvg_id": "492812", "endpoint_key": "http://h1/a.m3u8"},
+            {"name": "TVBS亚洲", "status": "PASS", "fingerprint": "ab", "media_seq": 7,
+             "tvg_id": "492812", "endpoint_key": "http://h1/b.m3u8"},
+        ])
+        self.assertEqual([r["status"] for r in rows], ["PASS", "PASS"])
+        self.assertEqual(rows[0]["fp_suspect"], "")
+
+    def test_upstream_switch_is_unreliable(self):
+        """间隔采样发现序号倒退 = 换了上游，播着播着跳台，不能当稳定源。"""
+        rows = self._mark([
+            {"name": "延边卫视", "status": "PASS", "fingerprint": "dd", "media_seq": 785597,
+             "stream_switch": "yes", "seq_delta": -3},
+        ])
+        self.assertEqual(rows[0]["status"], "UNRELIABLE")
+        self.assertIn("上游切换", rows[0]["unreliable_reason"])
+        self.assertIn("跳台", rows[0]["unreliable_reason"])
+
+    def test_directory_rotation_with_forward_sequence_stays_pass(self):
+        """目录按小时轮换、序号正常往前走，是好源，不能误降级。"""
+        rows = self._mark([
+            {"name": "吉林市新闻综合", "status": "PASS", "fingerprint": "ee", "media_seq": 100,
+             "stream_switch": "yes", "seq_delta": 12},
+        ])
+        self.assertEqual(rows[0]["status"], "PASS")
+        self.assertEqual(rows[0]["stream_switch"], "yes")
+
+    def test_unreliable_sources_do_not_reach_channel_outputs(self):
+        def entry(name, url):
+            return self.checker.Entry(extinf=f"#EXTINF:-1,{name}", url=url, name=name,
+                                      group="影视")
+
+        entries = [entry("CCTV怀旧剧场", "http://h/zbdq5.m3u8?id=hjjc")]
+        results = [{"name": "CCTV怀旧剧场", "channel_key": "CCTV怀旧剧场", "group": "影视",
+                    "status": "UNRELIABLE", "scheme": "http", "elapsed_ms": 10, "_index": 0}]
+        m3u, txt, channel_count = self.checker.merge_channels(results, entries)
+        self.assertEqual(channel_count, 0)
+        self.assertEqual([ln for ln in m3u if ln.startswith("http")], [])
+        self.assertNotIn("CCTV怀旧剧场", txt)
+
+
 class ArchiveHistory(unittest.TestCase):
     """history/YYYY-MM.jsonl：一天一行，当天重跑覆盖，不堆重复记录。"""
 
@@ -322,6 +434,7 @@ class ArchiveHistory(unittest.TestCase):
             rec = json.loads(lines[0])
             self.assertEqual((rec["total"], rec["pass"], rec["partial"], rec["fail"]),
                              (4, 2, 1, 1))
+            self.assertEqual(rec["unreliable"], 0)
             self.assertEqual(rec["failed"], ["B"])
             self.assertEqual(rec["shared_fp_groups"], 1)
             self.assertEqual(rec["suspect_fp_groups"], 0)  # A 与 A（备用）是同频道

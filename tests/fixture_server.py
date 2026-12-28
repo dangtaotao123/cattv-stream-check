@@ -5,15 +5,25 @@ assert behaviour instead of network luck. Standard library only.
 """
 from __future__ import annotations
 
+import hashlib
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# 同一个 404/占位响应体；真正的媒体分片按路径派生，避免不同频道被误判成同一路流。
 PAYLOAD = b"G" * 4096
 GUARDED = {"/g0.ts", "/g1.ts"}
 
 
+def body_for(path: str) -> bytes:
+    """每个路径一个稳定的独立内容：指纹区分得开『同一路流』与『不同源』。"""
+    seed = hashlib.sha256(path.encode()).digest()
+    return (seed * 128)[:4096]
+
+
 def media(segments, key=None, init=None, endlist=True):
     lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10"]
+    if not endlist:  # 直播清单带序号，扇出判据要用它
+        lines.append("#EXT-X-MEDIA-SEQUENCE:1000")
     if init:
         lines.append(f'#EXT-X-MAP:URI="{init}"')
     if key:
@@ -33,12 +43,12 @@ low/index.m3u8
 high/index.m3u8
 """
 
-# 最高档的清单本身就是 404，必须回落到次高档
+# 最高档的清单本身就是 404，必须回落到次高档（次高档用独立分片，避免和 /master.m3u8 撞指纹）
 MASTER_TOP_DEAD = """#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=1927833
 dead-high/index.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=232370
-high/index.m3u8
+high2/index.m3u8
 """
 
 MASTER_ALL_DEAD = """#EXTM3U
@@ -57,8 +67,12 @@ def build_routes():
         "/master-dead.m3u8": (200, hls, MASTER_ALL_DEAD),
         "/low/index.m3u8": (200, hls, media(["low0.ts", "low1.ts"], endlist=False)),
         "/high/index.m3u8": (200, hls, media(["high0.ts", "high1.ts"], endlist=False)),
-        # 直播滑窗：最早的 s0 已滚出窗口
+        "/high2/index.m3u8": (200, hls, media(["h20.ts", "h21.ts"], endlist=False)),
+        # 直播滑窗：最早的 s0 已滚出窗口（独占一路流，便于断言 PASS）
+        "/slider-solo.m3u8": (200, hls, media(["t0.ts", "t1.ts", "t2.ts", "t3.ts"], endlist=False)),
         "/slider.m3u8": (200, hls, media(["s0.ts", "s1.ts", "s2.ts", "s3.ts"], endlist=False)),
+        # 两个不同频道名共用的同一路流：链路全通，但内容不可信
+        "/dup.m3u8": (200, hls, media(["d0.ts", "d1.ts"], endlist=False)),
         "/enc.m3u8": (200, hls, media(["e0.ts", "e1.ts"], key=("AES-128", "key.bin"))),
         "/enc-missing-key.m3u8": (200, hls,
                                   media(["e2.ts", "e3.ts"], key=("AES-128", "gone.bin"))),
@@ -73,11 +87,12 @@ def build_routes():
         "/missing.m3u8": (404, "text/plain", "not found"),
         "/key.bin": (200, "application/octet-stream", b"K" * 16),
     }
-    for path in ("high/high0.ts", "high/high1.ts", "s1.ts", "s2.ts", "s3.ts",
+    for path in ("high/high0.ts", "high/high1.ts", "high2/h20.ts", "high2/h21.ts",
+                 "s1.ts", "s2.ts", "s3.ts", "t1.ts", "t2.ts", "t3.ts", "d0.ts", "d1.ts",
                  "e0.ts", "e1.ts", "e2.ts", "e3.ts", "c0.m4s", "c1.m4s",
                  "c2.m4s", "c3.m4s", "init.mp4", "g0.ts", "g1.ts"):
         routes["/" + path] = (200, "video/MP2T", PAYLOAD)
-    for path in ("low/low0.ts", "low/low1.ts", "s0.ts", "gone.bin", "no-init.mp4",
+    for path in ("low/low0.ts", "low/low1.ts", "s0.ts", "t0.ts", "gone.bin", "no-init.mp4",
                  "dead-high/index.m3u8"):
         routes[path] = (404, "text/plain", "gone")
     return routes
@@ -94,6 +109,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, "text/plain", b"referer required")
             return
         code, ctype, body = _Handler.routes.get(path, (404, "text/plain", "not found"))
+        if body is PAYLOAD:  # 分片内容按路径派生，同一路径（=同一路流）才撞指纹
+            body = body_for(path)
         self._send(code, ctype, body.encode() if isinstance(body, str) else body)
 
     def _send(self, code, ctype, data):
