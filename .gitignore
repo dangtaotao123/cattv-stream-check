@@ -1,0 +1,11 @@
+# 检测产物，不提交
+reports/
+reports-*/
+out*/
+v3.1-results/
+v3.1.1-results/
+live/*.checked.m3u
+
+# Python
+__pycache__/
+*.pyc

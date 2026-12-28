@@ -1,41 +1,112 @@
 # CatTV Stream Check
 
-This repository is a separate workspace for checking IPTV playlist endpoints.
-It does not modify the existing `tvbox-config` repository.
+IPTV 播放清单的**可达性检测器**：判断一条源现在还能不能起播，把能用的挑出来。
+纯 Python 标准库，无第三方依赖，本地和 GitHub Actions 都能直接跑。
 
-## Add your playlist
+只做"能不能取到"，不做解码验证——不判断画质、稳定性、地区可用性和频道身份。
 
-Upload your current candidate playlist to this exact path:
+```bash
+python scripts/checker.py live/live.m3u --outdir reports
+```
 
-`live/live.m3u`
+## 目录
 
-Keep the original source/author attribution in the playlist and any accompanying
-README/license notices. Only use streams you are authorized to access.
+```
+scripts/checker.py            # 唯一的检测实现（v2 / v3 / v3.1 / v3.1.1 已合并到这里）
+scripts/compare_reports.py    # 新旧两份 status.csv 的差异对比
+tests/fixture_server.py       # 本地假流服务，复刻各种失败现场
+tests/test_checker.py         # 21 条回归用例，不需要外网
+.github/workflows/check-streams.yml
+live/live.m3u                 # 唯一真源清单，人工维护（原 live-cn.m3u 已并入并删除）
+```
 
-## Run the check
+## 判定规则
 
-1. Open the **Actions** tab.
-2. Select **Check CatTV streams**.
-3. Click **Run workflow** and confirm.
-4. When complete, open the run and download the artifact
-   `cattv-stream-check-results`.
+| 状态 | 含义 |
+|---|---|
+| `PASS` | 起播链路的每一步都取得到：主清单 → 选中的 variant → `EXT-X-KEY`（若有）→ `EXT-X-MAP`（若有）→ 最新的媒体分片全部 2xx |
+| `PARTIAL` | 清单可达，但某一步没验证成功：加密 key 取不到、初始化片 404、返回的不是 HLS、或者只有最新分片能取 |
+| `FAIL` | 清单本身取不到（404 / 超时 / DNS），或采样的分片全灭 |
 
-The artifact contains:
-- `reports/status.csv`: per-channel check results
-- `reports/summary.txt`: totals and limitations
-- `live/live.checked.m3u`: candidate list containing only PASS results
+几条刻意的设计：
 
-## How to interpret results
+- **主清单按码率从高到低试**，前三个档位里第一个能用的胜出。不再固定取第一个——那通常是最低码率的纯音频档，会让正常频道冤死。
+- **直播清单采样最新的分片**，不是最早的。滑窗里最先过期的是头部，取头部会让好源被判 PARTIAL 后被丢掉。VOD（有 `EXT-X-ENDLIST`）仍然取头部。
+- **加密流会真的去取 key**（`key_ok` 列），fMP4 会真的去取初始化片（`map_ok` 列）。取不到不算 PASS——否则播放器黑屏，报告却是绿的。
+- **HTTP 200 但不是 HLS 一律 PARTIAL**，除非 Content-Type 明确是 `video/*` / `audio/*` / `application/octet-stream`。防盗链返回的 HTML 提示页因此不会被当成好源写进候选清单。
+- **报告里的 URL 去掉 query**，签名 token 不进 artifact；`live.checked.m3u` 里保留原始完整 URL，否则播不了。
+- 支持 `#EXTVLCOPT:http-referrer=` / `http-user-agent=`，需要 Referer 的授权源不会因为没带请求头被误判 FAIL。
 
-- `PASS`: an HLS playlist and its first media item were reachable from the GitHub runner.
-- `PARTIAL`: the endpoint responded, but a media item could not be verified or the
-  response was not recognized as HLS.
-- `FAIL`: this runner could not verify the endpoint.
+## 报告
 
-These checks are not full playback tests and do not establish stream stability,
-picture quality, geographic availability, or licensing. GitHub runners are not
-located on your home network, in mainland China, or on your US-LAX VPS. A failed
-result may be caused by region restrictions, anti-hotlinking, temporary errors,
-or expired tokens. Do not delete a channel solely because it is marked FAIL.
+`--outdir` 下产出三样：
 
-The original `live/live.m3u` is never overwritten.
+| 文件 | 内容 |
+|---|---|
+| `status.csv` | 每条源的判定。关键列见下 |
+| `summary.txt` | 总数、按分组统计、以及"多个频道共用同一首片指纹"的告警 |
+| `live.checked.m3u` | 只含 PASS 的候选清单，`#EXTINF` / `#EXTVLCOPT` 原样保留 |
+
+`status.csv` 主要列：`status`、`scheme`（http/https，用于识别明文源）、`http_status`、`playlist_type`、
+`variant_bw`（选中档位码率）、`variants_tried`、`segments_tested`、`segment_http`（各分片状态码）、
+`newest_segment_ok`、`key_method`、`key_ok`、`map_ok`、`fingerprint`（首片指纹，用于发现"多频道同一份数据"）、
+`detail`（人话原因）、`url`（已脱敏）。
+
+`summary.txt` 里除总数还会给**按协议**和**按分组**的拆分，http 明文源占比高时会单独提示。
+
+## 常用参数
+
+```bash
+--timeout 8          # 单请求超时秒数
+--workers 8          # 并发，上限 16
+--segments 2         # 每源采样几个分片
+--variant-tries 3    # 主清单最多试几个档位
+--retries 1          # 超时/连接类失败的额外重试次数
+--limit 50           # 只跑前 50 条，改逻辑后先这样冒烟
+--retest-from reports/status.csv   # 只复检上次 PARTIAL/FAIL 的条目（看新坏没坏）
+--history history/runs.jsonl       # 仅本地留痕用，不要接进 workflow（决策见 MIGRATION 第 4 节）
+```
+
+## 改造后怎么核对"判定没变差"
+
+```bash
+# 1) 先抽 5 条冒烟，确认脚本和网络都没问题
+python scripts/checker.py live/live.m3u --limit 5 --outdir reports-smoke
+
+# 2) 拿旧版 artifact 里的 status.csv 当基线（命名 old-status.csv）
+python scripts/compare_reports.py old-status.csv reports-smoke/status.csv
+```
+
+对比工具按 `url_fingerprint` 匹配同一条源，输出三组：
+
+- **改善**：旧版非 PASS、新版 PASS —— 多半是旧版误杀（采样了过期分片、或把最低档当唯一档）。
+- **退化**：旧版 PASS、新版非 PASS —— 必须逐条看 `detail`，要么源真坏了，要么旧版把 HTML 提示页误判成 PASS。
+- **一致**：两边同状态。
+
+没有退化（或退化的都能解释成"旧版误判"）再全量跑，这时候全量结果才值得信。
+
+## 在 Actions 里跑
+
+`Actions → Check streams → Run workflow`，参数留空即用默认值（`live/live.m3u`，采样 2 片，超时 8 秒，并发 8）。
+
+流程是**先跑 `tests/`，测试全绿才发起真实检测**——一个回归不会再产出误导性 artifact。
+跑完在 run 页面直接能看到汇总（已写进 Step Summary），完整报告在 artifact `stream-check-<run_number>`（保留 30 天）。
+
+要检测 `live/live-cn.m3u`，把 `playlist` 输入改成该路径即可。
+只想看看上次失败的源有没有恢复：`retest` 填 `reports/status.csv`（或上次 artifact 里的那份）——注意本地路径要有这个文件。
+
+## 已知局限
+
+- Runner 不在中国大陆，也不在你的家庭网络或 VPS 上。FAIL 可能是地区限制、防盗链、临时故障或 token 过期。**不要仅凭 FAIL 删频道。**
+- 只验证"能否取到"，不解码、不全片播放，不证明画质、持续稳定性、频道身份。
+- 每源单点采样（默认 2 片），不覆盖长时间抖动。
+
+## 维护约定
+
+1. **只有 `scripts/checker.py` 一个实现。** 要试新逻辑就加参数或分支，不要复制出 `checker_v4.py`——历史上四份实现的漂移正是 bug 的来源。
+2. **改判定逻辑先加测试。** 在 `tests/fixture_server.py` 里加一条路由复刻现场，在 `tests/test_checker.py` 里断言状态，`python -m unittest discover -s tests -v` 必须全绿。
+3. `live/live.m3u` 是唯一真源；`reports/` 与各类 `*.checked.m3u` 属于产物，不要提交（见 `.gitignore`）。
+
+## 合规
+
+清单里的源多为第三方转发。**只检测你有权访问的源**，并在源清单里保留原始作者/来源署名与许可声明。本工具只做可达性探测，不破解任何加密或鉴权。
