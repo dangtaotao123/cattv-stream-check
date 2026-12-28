@@ -30,7 +30,7 @@ on:
         required: false
   push:
     paths:
-      - "live/*.m3u"
+      - "live/live.m3u"          # 只认这一份真源；live.checked.m3u 由每日任务改，不再触发
       - "live/*.m3u8"
       - "scripts/**"
       - "tests/**"

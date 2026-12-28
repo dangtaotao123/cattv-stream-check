@@ -35,6 +35,16 @@ jobs:
       - name: Archive history line
         run: python scripts/archive_history.py reports/status.csv --history-dir history
 
+      - name: Publish checked playlist（订阅源）
+        run: |
+          COUNT=$(python -c "import csv;rows=list(csv.DictReader(open('reports/status.csv',encoding='utf-8-sig')));print(sum(1 for r in rows if r['status']=='PASS'))")
+          if [ "$COUNT" -gt 0 ]; then
+            cp reports/live.checked.m3u live/live.checked.m3u
+            echo "已更新 live/live.checked.m3u，PASS $COUNT 条"
+          else
+            echo "PASS=0，源站整体异常，保留上次的订阅清单不清空"
+          fi
+
       - name: Upload reports
         uses: actions/upload-artifact@v4
         with:
@@ -49,10 +59,10 @@ jobs:
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add history
+          git add history live/live.checked.m3u
           if git diff --staged --quiet; then
-            echo "历史无变化，跳过提交"
+            echo "历史与订阅清单都无变化，跳过提交"
           else
-            git commit -m "chore: 记录 $(date -u +%F) 检测结果"
+            git commit -m "chore: 记录 $(date -u +%F) 检测结果并更新订阅清单"
             git push
           fi
