@@ -61,6 +61,40 @@ FIELDS = [
 # 判「不可信」时，组内 media sequence 相差不超过这么多，说明是同一路流在扇出。
 FANOUT_SEQ_SPREAD = 5
 
+# 订阅清单的分组顺序：播放器按 group-title 分段显示，这里定死顺序，
+# 免得新加的源插到哪算哪、同一个分组被拆成好几段。
+GROUP_ORDER = ["央视", "卫视", "地方", "港澳台", "影视", "体育", "纪录", "其他"]
+
+# 历史遗留 / 手写的组名，统一并到 GROUP_ORDER 里的名字上。
+GROUP_ALIASES = {
+    "香港-综合": "港澳台",
+    "香港": "港澳台",
+    "澳门": "港澳台",
+    "台湾": "港澳台",
+    "港澳": "港澳台",
+    "其它": "其他",
+    "未分组": "其他",
+}
+
+
+def canonical_group(name: str) -> str:
+    """把任意组名收敛到 GROUP_ORDER 里的一个，认不出来的归「其他」。"""
+    g = (name or "").strip()
+    g = GROUP_ALIASES.get(g, g)
+    return g if g in GROUP_ORDER else "其他"
+
+
+def group_sort_key(name: str) -> int:
+    """分组排序键：GROUP_ORDER 的先后即列表里的先后。"""
+    return GROUP_ORDER.index(canonical_group(name))
+
+
+def set_group_title(attrs: str, group: str) -> str:
+    """把 #EXTINF 属性串里的 group-title 改成规定的组名，缺了就在末尾补上。"""
+    if 'group-title="' in attrs:
+        return re.sub(r'group-title="[^"]*"', f'group-title="{group}"', attrs, count=1)
+    return f'{attrs} group-title="{group}"'.strip()
+
 
 # --------------------------------------------------------------------------- #
 # m3u parsing
@@ -821,9 +855,8 @@ def merge_channels(results: list[dict], entries: list[Entry]) -> tuple[list[str]
             order.append(ck)
         buckets[ck].append(r)
 
-    m3u: list[str] = []
+    blocks: list[tuple[int, int, list[str]]] = []   # (分组序号, 原顺序, m3u 行)
     per_group: dict[str, list[str]] = {}
-    group_order: list[str] = []
     channel_count = 0
 
     for ck in order:
@@ -840,20 +873,21 @@ def merge_channels(results: list[dict], entries: list[Entry]) -> tuple[list[str]
 
         entry = entries[idx]
         attrs, _ = split_extinf(entry.extinf)
-        m3u.append(f"#EXTINF:{attrs},{ck}")
-        m3u.extend(entry.opts)
-        m3u.append(entry.url)
+        group = canonical_group(entry.group)
+        blocks.append((group_sort_key(group), channel_count,
+                       [f"#EXTINF:{set_group_title(attrs, group)},{ck}",
+                        *entry.opts, entry.url]))
 
-        group = entry.group or "其它"
-        if group not in per_group:
-            per_group[group] = []
-            group_order.append(group)
         urls = [entries[r["_index"]].url for r in passing
                 if isinstance(r.get("_index"), int) and 0 <= r["_index"] < len(entries)]
-        per_group[group].append(f"{ck},{'#'.join(urls)}")
+        per_group.setdefault(group, []).append(f"{ck},{'#'.join(urls)}")
+
+    # 分组按 GROUP_ORDER 排，组内保持清单里的原有先后（稳定排序）。
+    m3u: list[str] = [line for _, _, block in sorted(blocks, key=lambda b: (b[0], b[1]))
+                      for line in block]
 
     txt: list[str] = []
-    for group in group_order:
+    for group in sorted(per_group, key=group_sort_key):
         txt.append(f"{group},#genre#")
         txt.extend(per_group[group])
     return m3u, txt, channel_count

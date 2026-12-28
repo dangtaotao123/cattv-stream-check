@@ -394,6 +394,37 @@ class UnreliableMarking(unittest.TestCase):
         self.assertEqual([ln for ln in m3u if ln.startswith("http")], [])
         self.assertNotIn("CCTV怀旧剧场", txt)
 
+    def test_groups_follow_fixed_order_and_aliases(self):
+        """订阅清单的分组必须按固定顺序排，同名老组名并到新名字上。"""
+        plan = [("纪录甲", "纪录"), ("港台乙", "香港-综合"), ("央视丙", "央视"),
+                ("卫视丁", "卫视"), ("地方戊", "地方"), ("影视己", "影视"),
+                ("杂项庚", "未分组"), ("港台辛", "港澳台")]
+
+        def entry(name, group):
+            return self.checker.Entry(
+                extinf=f'#EXTINF:-1 group-title="{group}",{name}',
+                url=f"http://h/{name}.m3u8", name=name, group=group)
+
+        entries = [entry(n, g) for n, g in plan]
+        results = [{"name": n, "channel_key": n, "group": g, "status": "PASS",
+                    "scheme": "http", "elapsed_ms": 10, "_index": i}
+                   for i, (n, g) in enumerate(plan)]
+        m3u, txt, _ = self.checker.merge_channels(results, entries)
+
+        got = [self.checker.parse_attributes(ln)["GROUP-TITLE"]
+               for ln in m3u if ln.startswith("#EXTINF")]
+        self.assertEqual(got, ["央视", "卫视", "地方", "港澳台", "港澳台",
+                               "影视", "纪录", "其他"])
+        self.assertEqual([ln.split(",")[0] for ln in txt if ln.endswith("#genre#")],
+                         ["央视", "卫视", "地方", "港澳台", "影视", "纪录", "其他"])
+
+    def test_unknown_group_is_kept_out_of_named_groups(self):
+        """认不出来的组名不许插到已知分组中间，统一落到最后的「其他」。"""
+        self.assertEqual(self.checker.canonical_group("随便写写"), "其他")
+        self.assertEqual(self.checker.canonical_group("香港-综合"), "港澳台")
+        self.assertGreater(self.checker.group_sort_key("随便写写"),
+                           self.checker.group_sort_key("纪录"))
+
 
 class ArchiveHistory(unittest.TestCase):
     """history/YYYY-MM.jsonl：一天一行，当天重跑覆盖，不堆重复记录。"""
