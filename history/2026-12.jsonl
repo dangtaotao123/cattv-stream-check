@@ -1,1 +1,1 @@
-{"date": "2026-12-28", "total": 115, "pass": 110, "unreliable": 3, "partial": 0, "fail": 2, "failed": ["山东卫视", "HOY 78"], "partial_names": [], "unreliable_names": ["CCTV-Storm Music (1080p)", "CCTV-Women's Fashion SD (1080p)", "CETV-1（备用）"], "shared_fp_groups": 11, "suspect_fp_groups": 3}
+{"date": "2026-12-28", "total": 115, "pass": 113, "unreliable": 2, "partial": 0, "fail": 0, "failed": [], "partial_names": [], "unreliable_names": ["CCTV-8 电视剧", "东方卫视"], "shared_fp_groups": 9, "suspect_fp_groups": 1}
