@@ -1,0 +1,112 @@
+name: Check streams
+
+# 单一工作流：先跑回归测试，测试通过才发起真实检测。
+on:
+  workflow_dispatch:
+    inputs:
+      playlist:
+        description: "要检测的清单路径"
+        default: "live/live.m3u"
+        required: false
+      segments:
+        description: "每源采样分片数"
+        default: "2"
+        required: false
+      timeout:
+        description: "单请求超时（秒）"
+        default: "8"
+        required: false
+      workers:
+        description: "并发数（上限 16）"
+        default: "8"
+        required: false
+      limit:
+        description: "只检测前 N 条（0 = 全部，用于冒烟）"
+        default: "0"
+        required: false
+      retest:
+        description: "只复检上次报告里的 PARTIAL/FAIL（留空 = 全量）"
+        default: ""
+        required: false
+  push:
+    paths:
+      - "live/*.m3u"
+      - "live/*.m3u8"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/check-streams.yml"
+
+permissions:
+  contents: read
+
+# 同一个分支只保留一次运行，避免连推几次就并发跑出几倍的源站请求
+concurrency:
+  group: check-streams-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  test:
+    name: 回归测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run checker tests（本地假流，不访问外网）
+        run: python -m unittest discover -s tests -v
+
+  check:
+    name: 检测清单
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run checker
+        env:
+          PLAYLIST: ${{ inputs.playlist || 'live/live.m3u' }}
+          SEGMENTS: ${{ inputs.segments || '2' }}
+          TIMEOUT: ${{ inputs.timeout || '8' }}
+          WORKERS: ${{ inputs.workers || '8' }}
+          LIMIT: ${{ inputs.limit || '0' }}
+          RETEST: ${{ inputs.retest || '' }}
+        run: |
+          EXTRA=()
+          if [ -n "$RETEST" ]; then
+            EXTRA+=(--retest-from "$RETEST")
+          fi
+          python scripts/checker.py "$PLAYLIST" \
+            --outdir reports \
+            --segments "$SEGMENTS" \
+            --timeout "$TIMEOUT" \
+            --workers "$WORKERS" \
+            --limit "$LIMIT" \
+            "${EXTRA[@]}"
+
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -f reports/summary.txt ]; then
+            cat reports/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "没有生成 summary.txt，请查看日志。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload reports and candidate playlist
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-check-${{ github.run_number }}
+          path: |
+            reports/
+          if-no-files-found: error
+          retention-days: 30
