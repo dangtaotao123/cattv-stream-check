@@ -59,26 +59,29 @@ README.md                                   # 重写，与新实现对齐
 | 18 | 指纹撞车只在 summary 里占一句话，CSV 里看不出哪条源有问题，也分不清"主+备用"和"不同频道同一路流" | 新增 `fp_shared_count` / `fp_suspect` 两列，可在 CSV 里直接筛出可疑源 | `test_different_channel_names_on_one_stream_are_suspicious`、`test_two_names_on_one_stream_are_flagged_in_report` |
 | 19 | 没有时间线：单次 FAIL 分不清"源坏了"还是"这一下超时" | `daily-check.yml` 每天跑一次，`archive_history.py` 一天一行追加 `history/YYYY-MM.jsonl`（当天重跑覆盖，不堆重复） | `test_same_day_rerun_keeps_one_line`、`test_new_day_appends_a_second_line` |
 
-## 4. 四件事的结论
+## 4. 决策记录
 
 1. **`live-cn.m3u` 并入** → 已完成：它是 `live.m3u` 的真子集（缺 0 条），所以并入 = 删掉它，`live.m3u` 已是全集，131 条。工作流默认只跑 `live.m3u`。
-2. **历史清单删除** → 已完成：`live.checked.v2.m3u`、`live.v3.test.m3u` 一起删，`reports/` 与 `*.checked.m3u` 加进 `.gitignore`，以后产物只活在 artifact 里。
-3. **是否提交历史** → **已定：不把完整报告塞进仓库；只保留一行/天的聚合时间线。** 最初结论是"完全不提交"，理由是不值得为它多开 `contents: write`。首次真实运行（131 条，130 PASS / 1 FAIL）之后改为折中方案：`daily-check.yml` 每天产出**一行**记录（约 200 字节，含失败名单与撞车组数），单独一个工作流提交，主检测工作流仍是只读。这样既有趋势，又不会让仓库被大文件刷屏。
+2. **历史清单删除** → 已完成：`live.checked.v2.m3u`、`live.v3.test.m3u` 一起删，`reports/` 加进 `.gitignore`，产物只活在 artifact 里（订阅用的 `live/live.checked.m3u` 例外，见本节第 5 条）。
+3. **是否提交历史** → **已定：不把完整报告塞进仓库；只保留一行/天的聚合时间线。** 完整报告放仓库会让仓库膨胀、每次多一次提交、还容易触发新的运行；一行记录既能看趋势，又不占空间，因此采用折中方案：`daily-check.yml` 每天产出**一行**记录（约 200 字节，含失败名单与撞车组数），由单独一个工作流提交，主检测工作流仍是只读。
 
    | | 提交完整报告 | 一天一行（已采用） | 完全不提交（原方案） |
    |---|---|---|---|
    | 好处 | 可复现细节 | 有趋势、可定位连续失败；仓库几乎不增长；与主流程解耦 | 权限最省、零自动 commit |
    | 代价 | 仓库膨胀、每次多提交、易触发新 run | 需 `contents: write`；每天一个 commit；跨 60 天无提交会被 GitHub 停用定时任务 | 超 30 天后查不到任何历史 |
 
-4. **加协议标记** → 已完成：`status.csv` 新增 `scheme` 列（你清单里 http 117 / https 14），`summary.txt` 会按协议拆分并提示"http 为明文传输，部分播放器会拦"。没有做自动降权排序——那属于你的选源策略，工具只负责如实标注。
+4. **加协议标记** → 已完成：`status.csv` 新增 `scheme` 列（当前清单 http 117 / https 14），`summary.txt` 会按协议拆分并提示"http 为明文传输，部分播放器会拦"。没有做自动降权排序——排序属于选源策略，工具只负责如实标注。
+
+5. **订阅清单入库** → 已完成：筛过的清单每天覆盖写入 `live/live.checked.m3u` 并提交，对外给一个固定 raw 地址；`PASS=0`（源站整体异常）时保留旧文件不清空，避免订阅端变空。清单里的签名 URL 原样保留——去掉 query 就播不了。原来把 `*.checked.m3u` 全部忽略的做法只适合"产物只给人看"，不适合当订阅源。
 
 ## 5. 验证方式
 
 ```bash
-python -m unittest discover -s tests -v                      # 21 passed，纯本地
+python -m unittest discover -s tests -v                      # 30 passed，纯本地
 python scripts/checker.py live/live.m3u --limit 5 --outdir reports-smoke
 python scripts/compare_reports.py old-status.csv reports-smoke/status.csv
 ```
 
 第三条是核对"新版判定有没有变差"的关键：`old-status.csv` 从旧版 artifact 里拿。
-我这边没有对你的真实源发起批量请求——那会打到 31 个第三方主机上，留给你自己决定什么时候跑。
+
+批量检测有意留给 Actions 跑：131 条源分布在 31 个第三方主机上，从单一出口同时压过去容易触发限流，也会把"IP 被封"误读成"源坏了"。本地只在改逻辑时做抽条冒烟。
