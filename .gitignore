@@ -1,10 +1,9 @@
-# 检测产物，不提交
+# 检测产物，不提交（live/live.checked.m3u 例外：它是订阅源，由 daily-check 每天更新）
 reports/
 reports-*/
 out*/
 v3.1-results/
 v3.1.1-results/
-live/*.checked.m3u
 
 # Python
 __pycache__/

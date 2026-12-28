@@ -9,6 +9,22 @@ IPTV 播放清单的**可达性检测器**：判断一条源现在还能不能�
 python scripts/checker.py live/live.m3u --outdir reports
 ```
 
+## 订阅地址
+
+播放器里直接填这两个之一（`raw.githubusercontent.com` 就是仓库文件的原始地址，不需要登录）：
+
+| 用途 | 地址 |
+|---|---|
+| **筛过的清单**（只含当天 PASS 的源，每天 12:20 后更新） | `https://raw.githubusercontent.com/dangtaotao123/cattv-stream-check/main/live/live.checked.m3u` |
+| 原始清单（全部 131 条，人工维护，含暂时取不到的源） | `https://raw.githubusercontent.com/dangtaotao123/cattv-stream-check/main/live/live.m3u` |
+
+几点要知道：
+
+- `live.checked.m3u` 由 `daily-check` 每天生成并提交，**不要手改**，下次运行会覆盖；要增删频道改 `live/live.m3u`。
+- 如果某天 PASS 数为 0（源站整体异常），工作流会**保留上一次的清单不清空**，避免订阅端变空。
+- raw 地址有几分钟 CDN 缓存，`?v=日期` 可以绕过，但多数播放器会自己定时重取。
+- 清单里带 query 的签名 URL 会照原样保留（去掉了就播不了）；这类地址可能几小时到几天后过期，属于源站行为，不是检测出错。
+
 ## 目录
 
 ```
@@ -20,6 +36,7 @@ tests/test_checker.py         # 30 条回归用例，不需要外网
 .github/workflows/check-streams.yml        # push / 手动触发：先跑测试，再全量检测
 .github/workflows/daily-check.yml          # 每日定时：检测 + 归档 history/ 一行
 live/live.m3u                 # 唯一真源清单，人工维护（原 live-cn.m3u 已并入并删除）
+live/live.checked.m3u         # 订阅源：只含当天 PASS 的源，由 daily-check 每天覆盖
 history/YYYY-MM.jsonl         # 每日结果时间线，一天一行（由 daily-check 提交）
 ```
 
@@ -134,7 +151,7 @@ python scripts/compare_reports.py old-status.csv reports-smoke/status.csv
 
 1. **只有 `scripts/checker.py` 一个实现。** 要试新逻辑就加参数或分支，不要复制出 `checker_v4.py`——历史上四份实现的漂移正是 bug 的来源。
 2. **改判定逻辑先加测试。** 在 `tests/fixture_server.py` 里加一条路由复刻现场，在 `tests/test_checker.py` 里断言状态，`python -m unittest discover -s tests -v` 必须全绿。
-3. `live/live.m3u` 是唯一真源；`reports/` 与各类 `*.checked.m3u` 属于产物，不要提交（见 `.gitignore`）。
+3. `live/live.m3u` 是唯一真源；`reports/` 属于产物，不要提交（见 `.gitignore`）。`live/live.checked.m3u` 是唯一例外——它是订阅地址指向的文件，由每日任务生成提交，不要手工编辑。
 
 ## 合规
 
