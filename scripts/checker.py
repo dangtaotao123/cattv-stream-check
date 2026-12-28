@@ -47,10 +47,12 @@ RETRYABLE = {
     "HTTP_429", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504",
 }
 FIELDS = [
-    "name", "group", "status", "scheme", "http_status", "playlist_type", "variant_bw",
-    "variants_tried", "segments_in_playlist", "segments_tested", "segment_http",
-    "newest_segment_ok", "key_method", "key_ok", "map_ok", "content_type",
-    "redirect_host", "requests", "elapsed_ms", "detail",
+    "name", "channel_key", "group", "status", "scheme", "http_status", "playlist_type",
+    "variant_bw", "variants_tried", "segments_in_playlist", "segments_tested",
+    "segment_http", "newest_segment_ok", "key_method", "key_ok", "map_ok",
+    "content_type", "redirect_host", "seg_prefixes", "discontinuities",
+    "media_seq", "seq_delta", "stream_switch",
+    "requests", "elapsed_ms", "detail",
     "endpoint_key", "url_fingerprint", "fingerprint", "fp_shared_count",
     "fp_suspect", "url",
 ]
@@ -295,6 +297,42 @@ def scheme_of(url: str) -> str:
         return ""
 
 
+RE_BACKUP_SUFFIX = re.compile(
+    r"[\s\-_]*[（(【\[]\s*(备用|備用|backup|备线|线路\s*\d+)\s*[)）】\]]\s*$",
+    re.IGNORECASE,
+)
+RE_BACKUP_TAIL = re.compile(r"[\s\-_]+(备用|備用|backup|备线)$", re.IGNORECASE)
+
+
+def channel_key(name: str) -> str:
+    """把同一频道的多个源归到一起：'CCTV-3 综艺（备用）' -> 'CCTV-3 综艺'。
+
+    只去掉结尾的『（备用）』这类标记，不动频道名本体——不同频道名绝不能合并，
+    否则会把一路错流包装成正常频道。
+    """
+    out = (name or "").strip()
+    prev = None
+    while out and out != prev:
+        prev = out
+        out = RE_BACKUP_TAIL.sub("", RE_BACKUP_SUFFIX.sub("", out)).strip()
+    return out or (name or "").strip()
+
+
+def seg_prefix(url: str) -> str:
+    """分片的『同一路流』前缀：主机 + 目录。换主机或换目录往往意味着换了上游。"""
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    directory = p.path.rsplit("/", 1)[0]
+    return f"{p.netloc.lower()}{directory}"
+
+
+def media_sequence_of(text: str) -> int | None:
+    m = re.search(r"#EXT-X-MEDIA-SEQUENCE:\s*(\d+)", text or "", re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
 def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
     started = time.monotonic()
     requests_made = 0
@@ -307,7 +345,8 @@ def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
 
     row = {k: "" for k in FIELDS}
     row.update({
-        "name": entry.name, "group": entry.group, "status": "FAIL",
+        "name": entry.name, "channel_key": channel_key(entry.name),
+        "group": entry.group, "status": "FAIL",
         "scheme": scheme_of(entry.url),
         "variants_tried": 0, "segments_tested": 0, "requests": 0,
         "newest_segment_ok": False, "key_ok": "", "map_ok": "",
@@ -352,6 +391,7 @@ def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
     # ---- master playlist: try variants from the highest bitrate down ----------
     media = info
     media_url = first.final_url
+    media_text = text
     if info["variants"]:
         ordered = sorted(info["variants"], key=lambda x: x[0], reverse=True)
         last_error = ""
@@ -362,11 +402,13 @@ def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
             if not got.ok:
                 last_error = got.error or "请求失败"
                 continue
-            child = parse_hls(got.body.decode("utf-8-sig", errors="replace"), got.final_url)
+            child_text = got.body.decode("utf-8-sig", errors="replace")
+            child = parse_hls(child_text, got.final_url)
             if not child["is_hls"]:
                 last_error = "VARIANT_NOT_HLS"
                 continue
             chosen, media, media_url = bw, child, got.final_url
+            media_text = child_text
             row["redirect_host"] = (
                 urllib.parse.urlsplit(got.final_url).hostname or row["redirect_host"]
             )
@@ -434,6 +476,29 @@ def check_channel(index: int, entry: Entry, args: argparse.Namespace) -> dict:
     row["segment_http"] = ";".join(codes)
     row["newest_segment_ok"] = bool(codes) and codes[-1].startswith("2")
     row["fingerprint"] = fingerprint
+    row["seg_prefixes"] = len({seg_prefix(u) for u in sample})
+    row["discontinuities"] = len(re.findall(r"#EXT-X-DISCONTINUITY\b", media_text, re.IGNORECASE))
+    seq_before = media_sequence_of(media_text)
+    row["media_seq"] = "" if seq_before is None else seq_before
+
+    # ---- 可选：隔一段时间再取一次清单，看这路流有没有换掉 -------------------
+    # 有些源前几分钟是 A 台，过一会儿跳到 B 台（换上游/轮播）。同一个媒体序号应
+    # 单调前进；序号倒退、或者分片目录整段变了，就是换了源。
+    if args.continuity_gap > 0 and not media["endlist"] and segments:
+        prefixes_before = {seg_prefix(u) for u in segments}
+        time.sleep(args.continuity_gap)
+        again = get(media_url, MAX_PLAYLIST_BYTES)
+        if again.ok and again.body:
+            text2 = again.body.decode("utf-8-sig", errors="replace")
+            seq_after = media_sequence_of(text2)
+            if seq_before is not None and seq_after is not None:
+                row["seq_delta"] = seq_after - seq_before
+            info2 = parse_hls(text2, again.final_url)
+            changed = bool(info2["segments"]) and \
+                {seg_prefix(u) for u in info2["segments"]} != prefixes_before
+            backward = seq_before is not None and seq_after is not None and seq_after < seq_before
+            if changed or backward:
+                row["stream_switch"] = "yes"
 
     if good == len(codes) and codes:
         if key_problem:
@@ -500,6 +565,64 @@ def annotate_fingerprints(results: list[dict]) -> tuple[dict[str, list[str]], se
     return collisions, suspect
 
 
+def rank_source(row: dict) -> tuple:
+    """同频道多个源时选主用源：https 优先，其次响应更快。"""
+    return (0 if (row.get("scheme") or "") == "https" else 1,
+            int(row.get("elapsed_ms") or 0))
+
+
+def merge_channels(results: list[dict], entries: list[Entry]) -> tuple[list[str], list[str], int]:
+    """把『同一频道的主用源 + 备用源』并成一条频道，返回 (m3u 行, TVBox txt 行, 频道数)。
+
+    m3u 每个频道只留最好的一条源，谁都能播；txt 用 `频道名,url1#url2` 让 TVBox
+    系客户端能在一个频道里切线路。判定完全不变，只是输出形态不同。
+    """
+    order: list[str] = []
+    buckets: dict[str, list[dict]] = {}
+    for r in results:
+        ck = (r.get("channel_key") or r.get("name") or "").strip()
+        if ck not in buckets:
+            buckets[ck] = []
+            order.append(ck)
+        buckets[ck].append(r)
+
+    m3u: list[str] = []
+    per_group: dict[str, list[str]] = {}
+    group_order: list[str] = []
+    channel_count = 0
+
+    for ck in order:
+        passing = [r for r in buckets[ck] if r.get("status") == "PASS"]
+        if not passing:
+            continue
+        passing.sort(key=rank_source)
+        best = passing[0]
+        idx = best.get("_index")
+        if not isinstance(idx, int) or not (0 <= idx < len(entries)):
+            continue
+        channel_count += 1
+
+        entry = entries[idx]
+        attrs, _ = split_extinf(entry.extinf)
+        m3u.append(f"#EXTINF:{attrs},{ck}")
+        m3u.extend(entry.opts)
+        m3u.append(entry.url)
+
+        group = entry.group or "其它"
+        if group not in per_group:
+            per_group[group] = []
+            group_order.append(group)
+        urls = [entries[r["_index"]].url for r in passing
+                if isinstance(r.get("_index"), int) and 0 <= r["_index"] < len(entries)]
+        per_group[group].append(f"{ck},{'#'.join(urls)}")
+
+    txt: list[str] = []
+    for group in group_order:
+        txt.append(f"{group},#genre#")
+        txt.extend(per_group[group])
+    return m3u, txt, channel_count
+
+
 def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
                   args: argparse.Namespace) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
@@ -511,6 +634,13 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
 
     counts = {s: sum(1 for r in results if r["status"] == s)
               for s in ("PASS", "PARTIAL", "FAIL")}
+
+    m3u_lines, txt_lines, channel_count = merge_channels(results, entries)
+    (outdir / "live.channels.m3u").write_text(
+        "#EXTM3U\n" + "\n".join(m3u_lines) + "\n", encoding="utf-8", newline="\n")
+    (outdir / "live.lines.txt").write_text(
+        "\n".join(txt_lines) + "\n", encoding="utf-8", newline="\n")
+
     groups: dict[str, dict[str, int]] = {}
     for r in results:
         bucket = groups.setdefault(r["group"] or "(未分组)", {"PASS": 0, "PARTIAL": 0, "FAIL": 0})
@@ -522,6 +652,7 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
         f"PASS（起播链路完整）：{counts['PASS']}",
         f"PARTIAL（清单可达但有一步没验证成功）：{counts['PARTIAL']}",
         f"FAIL（清单本身取不到）：{counts['FAIL']}",
+        f"频道数（按名归并『（备用）』后）：{channel_count}",
         "",
     ]
     schemes: dict[str, dict[str, int]] = {}
@@ -594,6 +725,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--segments", type=int, default=2, help="每源采样分片数")
     ap.add_argument("--variant-tries", type=int, default=3, help="主清单最多试几个档位")
     ap.add_argument("--retries", type=int, default=1, help="瞬时失败的额外重试次数")
+    ap.add_argument("--continuity-gap", type=float, default=0.0,
+                    help="隔 N 秒再取一次清单，发现『播几分钟后换台』（0=关闭，会增加耗时）")
     ap.add_argument("--limit", type=int, default=0, help="只检测前 N 条（冒烟测试）")
     ap.add_argument("--retest-from", type=Path, default=None,
                     help="只复检该 status.csv 里指定状态的条目")
