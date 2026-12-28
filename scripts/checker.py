@@ -794,7 +794,7 @@ def annotate_fingerprints(results: list[dict]) -> tuple[dict[str, list[str]], se
     return collisions, suspect
 
 
-def mark_unreliable(results: list[dict]) -> int:
+def mark_unreliable(results: list[dict], keep: set[str] | None = None) -> int:
     """PASS 只证明『当前网络取得到』，不证明『这就是这个频道』。
 
     这里把两类「取得到但不能用」的源降级成 UNRELIABLE，任一命中即降级：
@@ -805,7 +805,12 @@ def mark_unreliable(results: list[dict]) -> int:
 
     UNRELIABLE 不进 live.checked.m3u / live.channels.m3u / live.lines.txt，
     也不计入 PASS 数，避免把「能下载」错当成「能看」。
+
+    keep 是人工确认保留的频道（live/keep.txt）：命中判据仍记账到 unreliable_reason，
+    但不降级、照常发布——留给「源站会轮换上游，但人工实测画面台标都对」的误判场景。
+    注意只覆盖 UNRELIABLE，连不上的 FAIL 依然不发布。
     """
+    keep = keep or set()
     marked = 0
     for r in results:
         r.setdefault("unreliable_reason", "")
@@ -827,10 +832,17 @@ def mark_unreliable(results: list[dict]) -> int:
             # 情况会误伤好源，那种只留 stream_switch=yes 当线索，不降级。
             if delta_val is not None and delta_val < 0:
                 reasons.append(f"间隔采样发现上游切换（序号倒退 {delta_val}），播放中会跳台")
-        if reasons:
-            r["status"] = "UNRELIABLE"
-            r["unreliable_reason"] = "；".join(reasons)
-            marked += 1
+        if not reasons:
+            continue
+        reason = "；".join(reasons)
+        key = (r.get("channel_key") or r.get("name") or "").strip()
+        if key in keep:
+            # 人工白名单：判据留着，但不剔除，照常发布。
+            r["unreliable_reason"] = f"人工保留（{reason}）"
+            continue
+        r["status"] = "UNRELIABLE"
+        r["unreliable_reason"] = reason
+        marked += 1
     return marked
 
 
@@ -897,7 +909,7 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
                   args: argparse.Namespace) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     collisions, suspect = annotate_fingerprints(results)
-    unreliable = mark_unreliable(results)
+    unreliable = mark_unreliable(results, getattr(args, "keep_keys", None))
     with (outdir / "status.csv").open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         writer.writeheader()
@@ -1031,6 +1043,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="死源黑名单（默认读 blocklist.txt）")
     ap.add_argument("--paused", type=Path, default=None,
                     help="人工暂停发布名单（默认读 paused.txt）")
+    ap.add_argument("--keep", type=Path, default=None,
+                    help="人工确认保留名单：判成 UNRELIABLE 也照常发布（默认读 keep.txt）")
     args = ap.parse_args(argv)
 
     def sidecar(arg: Path | None, filename: str) -> Path | None:
@@ -1043,6 +1057,9 @@ def main(argv: list[str] | None = None) -> int:
     blocklist = load_exclusions(sidecar(args.blocklist, "blocklist.txt"))
     paused = load_exclusions(sidecar(args.paused, "paused.txt"))
     args.exclusions = blocklist.merge(paused)
+    # 人工确认保留：名单里写的是频道名，比对时用归并后的 channel_key。
+    keep_rules = load_exclusions(sidecar(args.keep, "keep.txt"))
+    args.keep_keys = {channel_key(n, args.aliases) for n in keep_rules.names}
 
     entries = parse_playlist(args.playlist)
     if not entries:

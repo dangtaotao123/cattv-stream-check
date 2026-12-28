@@ -425,6 +425,30 @@ class UnreliableMarking(unittest.TestCase):
         self.assertGreater(self.checker.group_sort_key("随便写写"),
                            self.checker.group_sort_key("纪录"))
 
+    def test_keep_list_publishes_flagged_channel(self):
+        """人工确认保留的频道：判据记账但不剔除，照常发布。"""
+        row = {"name": "CCTV-8 电视剧", "channel_key": "CCTV-8 电视剧", "status": "PASS",
+               "fp_suspect": "yes", "_fp_same_host_conflict": True, "_fp_seq_spread": 2}
+        marked = self.checker.mark_unreliable([row], {"CCTV-8 电视剧"})
+        self.assertEqual(marked, 0)
+        self.assertEqual(row["status"], "PASS")
+        self.assertIn("人工保留", row["unreliable_reason"])
+        self.assertIn("同一主机", row["unreliable_reason"])
+
+    def test_keep_list_does_not_rescue_failed_channel(self):
+        """白名单只覆盖 UNRELIABLE，连不上的 FAIL 依然不发布。"""
+        row = {"name": "东方卫视", "channel_key": "东方卫视", "status": "FAIL"}
+        self.checker.mark_unreliable([row], {"东方卫视"})
+        self.assertEqual(row["status"], "FAIL")
+
+    def test_channel_outside_keep_list_is_still_downgraded(self):
+        """不在白名单里的频道，命中判据仍降级成 UNRELIABLE。"""
+        row = {"name": "某台", "channel_key": "某台", "status": "PASS",
+               "fp_suspect": "yes", "_fp_same_host_conflict": True, "_fp_seq_spread": 1}
+        marked = self.checker.mark_unreliable([row], {"CCTV-8 电视剧"})
+        self.assertEqual(marked, 1)
+        self.assertEqual(row["status"], "UNRELIABLE")
+
 
 class ArchiveHistory(unittest.TestCase):
     """history/YYYY-MM.jsonl：一天一行，当天重跑覆盖，不堆重复记录。"""
