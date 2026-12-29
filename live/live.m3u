@@ -229,3 +229,198 @@ http://192.151.150.154/live/cctv9hd.m3u8
 https://amg00405-rakutentv-cgtndocumentary-rakuten-0ql8j.amagi.tv/master.m3u8
 #EXTINF:-1 tvg-id="CGTN纪录" tvg-logo="https://tb.zbds.top/logo/CGTN纪录.png" group-title="纪录",CGTN纪录
 https://0472.org/hls/cgtnd.m3u8
+
+# === 候选源合并预览：2026-12-29；仅本地预览，未提交 ===
+#EXTM3U
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-1.png" group-title="央视",CCTV-1 综合
+# VLC实测备注：尚可
+http://173.208.234.146/live/cctv1.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-1.png" group-title="央视",CCTV-1 综合
+# VLC实测备注：略卡顿
+http://112.99.193.34:9901/tsfile/live/1017_1.m3u8?key=txiptv&playlive=1&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-2.png" group-title="央视",CCTV-2 财经
+# VLC实测备注：尚可
+http://219.147.245.238:25480/newlive/live/hls/2/live.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-2.png" group-title="央视",CCTV-2 财经
+# VLC实测备注：尚可
+http://112.123.243.37:50085/tsfile/live/0002_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-2.png" group-title="央视",CCTV-2 财经
+# VLC实测备注：尚可
+http://101.66.199.59:9901/tsfile/live/0002_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-3.png" group-title="央视",CCTV-3 综艺
+# VLC实测备注：尚可
+http://112.123.243.37:50085/tsfile/live/0003_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-3.png" group-title="央视",CCTV-3 综艺
+# VLC实测备注：略卡
+http://119.39.9.8:9901/tsfile/live/0003_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-3.png" group-title="央视",CCTV-3 综艺
+# VLC实测备注：略卡
+http://101.66.199.59:9901/tsfile/live/0003_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-4.png" group-title="央视",CCTV-4 中文国际
+# VLC实测备注：尚可
+http://120.40.39.246:352/newlive/live/hls/4/live.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-4.png" group-title="央视",CCTV-4 中文国际
+# VLC实测备注：尚可；清晰度略差
+http://119.39.9.8:9901/tsfile/live/0004_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-5.png" group-title="央视",CCTV-5 体育
+# VLC实测备注：尚可
+http://38.75.136.137:98/gslb/dsdqpub/cctv5hd.m3u8?auth=testpub
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-5.png" group-title="央视",CCTV-5 体育
+# VLC实测备注：尚可
+http://38.75.136.137:98/gslb/dsdqbv/cctv5hd.m3u8?auth=test20251009
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-5.png" group-title="央视",CCTV-5 体育
+# VLC实测备注：略卡；画面比例有异
+http://221.226.51.220:50081/newlive/live/hls/5/live.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-5+.png" group-title="央视",CCTV-5+ 体育赛事
+# VLC实测备注：尚可
+http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-5PLUS/G_CCTV-5PLUS.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-5+.png" group-title="央视",CCTV-5+ 体育赛事
+# VLC实测备注：尚可
+http://121.57.88.206:898/hls/18/index.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-5+.png" group-title="央视",CCTV-5+ 体育赛事
+# VLC实测备注：尚可
+http://219.147.245.238:25480/newlive/live/hls/6/live.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-5+.png" group-title="央视",CCTV-5+ 体育赛事
+# VLC实测备注：尚可
+http://45.192.97.170:8880/play/1837.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-6.png" group-title="央视",CCTV-6 电影
+# VLC实测备注：流畅
+http://124.228.160.201:9901/tsfile/live/0006_1.m3u8?key=txiptv&playlive=1&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-6.png" group-title="央视",CCTV-6 电影
+# VLC实测备注：尚可；路径编号待复核
+http://112.123.243.37:50085/tsfile/live/0007_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-6.png" group-title="央视",CCTV-6 电影
+# VLC实测备注：尚可
+http://107.150.60.122/live/cctv6hd.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-6.png" group-title="央视",CCTV-6 电影
+# VLC实测备注：略卡
+http://101.66.199.59:9901/tsfile/live/0006_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-7.png" group-title="央视",CCTV-7 国防军事
+# VLC实测备注：流畅
+http://218.104.239.114:9901/tsfile/live/0007_1.m3u8?key=txiptv&playlive=1&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-7.png" group-title="央视",CCTV-7 国防军事
+# VLC实测备注：流畅；路径编号待复核
+http://120.40.39.246:352/newlive/live/hls/8/live.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-8.png" group-title="央视",CCTV-8 电视剧
+# VLC实测备注：流畅
+http://59.172.112.202:8000/hls/8/index.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-8.png" group-title="央视",CCTV-8 电视剧
+# VLC实测备注：流畅；画面比例有异
+http://221.226.51.220:50081/newlive/live/hls/8/live.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-8.png" group-title="央视",CCTV-8 电视剧
+# VLC实测备注：略卡
+http://101.66.198.104:9901/tsfile/live/0008_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-8.png" group-title="央视",CCTV-8 电视剧
+# VLC实测备注：略卡
+http://101.66.199.59:9901/tsfile/live/0008_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-9.png" group-title="央视",CCTV-9 纪录
+# VLC实测备注：尚可
+http://101.66.198.56:9901/tsfile/live/0009_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-9.png" group-title="央视",CCTV-9 纪录
+# VLC实测备注：略卡
+http://101.66.198.104:9901/tsfile/live/0009_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-10.png" group-title="央视",CCTV-10 科教
+# VLC实测备注：略卡
+http://101.66.198.154:9901/tsfile/live/0010_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-10.png" group-title="央视",CCTV-10 科教
+# VLC实测备注：略卡；路径编号待复核
+http://112.123.243.37:50085/tsfile/live/0011_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-11.png" group-title="央视",CCTV-11 戏曲
+# VLC实测备注：流畅；路径编号待复核
+http://112.123.243.37:50085/tsfile/live/0012_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-11.png" group-title="央视",CCTV-11 戏曲
+# VLC实测备注：尚可
+http://107.150.60.122/live/cctv11hd.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-11.png" group-title="央视",CCTV-11 戏曲
+# VLC实测备注：尚可
+http://45.192.97.170:8880/play/265877.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-11.png" group-title="央视",CCTV-11 戏曲
+# VLC实测备注：尚可
+http://173.208.234.146/live/cctv11.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-12.png" group-title="央视",CCTV-12 社会与法
+# VLC实测备注：流畅
+http://112.123.243.37:50085/tsfile/live/0013_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-12.png" group-title="央视",CCTV-12 社会与法
+# VLC实测备注：流畅
+http://183.223.157.123:85/tsfile/live/0012_1.m3u8?key=txiptv
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-12.png" group-title="央视",CCTV-12 社会与法
+# VLC实测备注：流畅
+http://218.104.239.114:9901/tsfile/live/0012_1.m3u8?key=txiptv&playlive=1&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-12.png" group-title="央视",CCTV-12 社会与法
+# VLC实测备注：尚可
+http://101.66.194.243:9901/tsfile/live/0012_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-12.png" group-title="央视",CCTV-12 社会与法
+# VLC实测备注：尚可
+http://38.75.136.137:98/gslb/dsdqpub/cctv12hd.m3u8?auth=testpub
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-12.png" group-title="央视",CCTV-12 社会与法
+# VLC实测备注：尚可
+http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv12hd
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-12.png" group-title="央视",CCTV-12 社会与法
+# VLC实测备注：略卡
+http://101.66.199.59:9901/tsfile/live/0012_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-12.png" group-title="央视",CCTV-12 社会与法
+# VLC实测备注：略卡
+http://101.66.195.168:9901/tsfile/live/0012_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-13.png" group-title="央视",CCTV-13 新闻
+# VLC实测备注：尚可
+http://38.75.136.137:98/gslb/dsdqpub/cctv13hd.m3u8?auth=testpub
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-13.png" group-title="央视",CCTV-13 新闻
+# VLC实测备注：尚可
+http://101.66.198.104:9901/tsfile/live/0013_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-13.png" group-title="央视",CCTV-13 新闻
+# VLC实测备注：略卡；路径编号待复核
+http://112.123.243.37:50085/tsfile/live/0014_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-13.png" group-title="央视",CCTV-13 新闻
+# VLC实测备注：略卡
+http://101.66.194.243:9901/tsfile/live/0013_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-14.png" group-title="央视",CCTV-14 少儿
+# VLC实测备注：流畅；路径编号待复核
+http://112.123.243.37:50085/tsfile/live/0015_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-14.png" group-title="央视",CCTV-14 少儿
+# VLC实测备注：流畅
+http://101.66.194.243:9901/tsfile/live/0014_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-14.png" group-title="央视",CCTV-14 少儿
+# VLC实测备注：流畅
+http://101.66.198.104:9901/tsfile/live/0014_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-15.png" group-title="央视",CCTV-15 音乐
+# VLC实测备注：流畅；路径编号待复核
+http://112.123.243.37:50085/tsfile/live/0016_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-15.png" group-title="央视",CCTV-15 音乐
+# VLC实测备注：流畅；画面比例异常
+http://101.66.198.154:9901/tsfile/live/0015_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-15.png" group-title="央视",CCTV-15 音乐
+# VLC实测备注：流畅；画面比例异常
+http://124.90.45.52:9901/tsfile/live/1014_1.m3u8?key=txiptv&playlive=1&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-16.png" group-title="央视",CCTV-16 奥林匹克
+# VLC实测备注：流畅
+http://122.136.195.178:8085/hls/16/index.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-16.png" group-title="央视",CCTV-16 奥林匹克
+# VLC实测备注：尚可
+http://38.75.136.137:98/gslb/dsdqbv/cctv164k.m3u8?auth=test20251009
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-16.png" group-title="央视",CCTV-16 奥林匹克
+# VLC实测备注：尚可
+http://173.208.234.146/live/cctv16.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-16.png" group-title="央视",CCTV-16 奥林匹克
+# VLC实测备注：尚可
+http://38.75.136.137:98/gslb/dsdqbv/cctv16hd.m3u8?auth=test20251009
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-16.png" group-title="央视",CCTV-16 奥林匹克
+# VLC实测备注：尚可
+http://104.152.209.49:8181/720p/cctv16.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-17.png" group-title="央视",CCTV-17 农业农村
+# VLC实测备注：流畅
+http://74.91.26.218:82/live/cctv17hd.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-17.png" group-title="央视",CCTV-17 农业农村
+# VLC实测备注：流畅
+https://shangyan-livod-cdn.cmsrict.com/gitv_live/G_CCTV-17-HQ/G_CCTV-17-HQ.m3u8
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-17.png" group-title="央视",CCTV-17 农业农村
+# VLC实测备注：尚可
+http://192.151.150.154/live/cctv17hd.m3u8
+#EXTINF:-1 group-title="超高清",CCTV-4K
+# VLC实测备注：未提供备注
+http://38.75.136.137:98/gslb/dsdqbv/cctv4k.m3u8?auth=test20251009
+#EXTINF:-1 group-title="超高清",CCTV-4K
+# VLC实测备注：未提供备注
+http://104.152.209.49:8181/720p/cctv4k.m3u8
+#EXTINF:-1 group-title="超高清",CCTV-8K
+# VLC实测备注：未提供备注
+http://192.151.150.154/live/cctv8k.m3u8
