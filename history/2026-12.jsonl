@@ -1,1 +1,2 @@
 {"date": "2026-12-28", "total": 115, "pass": 108, "unreliable": 0, "partial": 5, "fail": 2, "failed": ["上虞文化影视", "华视新闻"], "partial_names": ["TVBS亚洲（备用）", "TVBS新闻", "镜新闻", "东森新闻", "中天新闻"], "unreliable_names": [], "shared_fp_groups": 9, "suspect_fp_groups": 2}
+{"date": "2026-12-29", "total": 208, "pass": 196, "unreliable": 0, "partial": 0, "fail": 12, "failed": ["CCTV-15 音乐", "CCTV-16 奥林匹克", "HOY 77", "HOY 78", "TVBS亚洲", "TVB剧集台", "华视新闻", "壹电视", "翡翠台", "黄金翡翠台", "广东体育", "广东体育"], "partial_names": [], "unreliable_names": [], "shared_fp_groups": 3, "suspect_fp_groups": 3}
