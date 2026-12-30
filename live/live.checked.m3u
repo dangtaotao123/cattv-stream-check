@@ -117,6 +117,8 @@ http://101.66.198.104:9901/tsfile/live/0014_1.m3u8?key=txiptv&playlive=0&authid=
 http://112.123.243.37:50085/tsfile/live/0016_1.m3u8?key=txiptv&playlive=0&authid=0
 #EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-15.png" group-title="央视",CCTV-15 音乐
 http://101.66.198.154:9901/tsfile/live/0015_1.m3u8?key=txiptv&playlive=0&authid=0
+#EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-15.png" group-title="央视",CCTV-15 音乐
+http://124.90.45.52:9901/tsfile/live/1014_1.m3u8?key=txiptv&playlive=1&authid=0
 #EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-16.png" group-title="央视",CCTV-16 奥林匹克
 http://122.136.195.178:8085/hls/16/index.m3u8
 #EXTINF:-1 tvg-logo="https://tb.zbds.top/logo/CCTV-16.png" group-title="央视",CCTV-16 奥林匹克
@@ -181,8 +183,6 @@ https://0472.org/hls/cgtnx.m3u8
 http://107.150.60.122/live/dnwshd.m3u8
 #EXTINF:-1 tvg-id="东方卫视" tvg-logo="https://tb.zbds.top/logo/东方卫视.png" group-title="卫视",东方卫视
 http://107.150.60.122/live/dfwshd.m3u8
-#EXTINF:-1 tvg-id="云南卫视" tvg-logo="https://tb.zbds.top/logo/云南卫视.png" group-title="卫视",云南卫视
-http://107.150.60.122/live/ynwshd.m3u8
 #EXTINF:-1 tvg-id="内蒙古卫视" tvg-logo="https://tb.zbds.top/logo/内蒙古卫视.png" group-title="卫视",内蒙古卫视
 http://107.150.60.122/live/nmgws.m3u8
 #EXTINF:-1 tvg-id="北京卫视" tvg-logo="https://tb.zbds.top/logo/北京卫视.png" group-title="卫视",北京卫视
@@ -195,8 +195,6 @@ http://107.150.60.122/live/scwshd.m3u8
 http://107.150.60.122/live/nfws.m3u8
 #EXTINF:-1 tvg-id="宁夏卫视" tvg-logo="https://tb.zbds.top/logo/宁夏卫视.png" group-title="卫视",宁夏卫视
 http://107.150.60.122/live/nxws.m3u8
-#EXTINF:-1 tvg-id="山东卫视" tvg-logo="https://tb.zbds.top/logo/山东卫视.png" group-title="卫视",山东卫视
-http://120.76.248.139/live/bfgd/4200000099.m3u8
 #EXTINF:-1 tvg-id="广东卫视" tvg-logo="https://tb.zbds.top/logo/广东卫视.png" group-title="卫视",广东卫视
 http://107.150.60.122/live/gdwshd.m3u8
 #EXTINF:-1 tvg-id="广西卫视" tvg-logo="https://tb.zbds.top/logo/广西卫视.png" group-title="卫视",广西卫视
@@ -273,18 +271,20 @@ http://38.64.72.148/hls/modn/list/4005/chunklist1.m3u8
 http://38.64.72.148/hls/modn/list/4005/playlist.m3u8
 #EXTINF:-1 tvg-id="492812" tvg-logo="https://tb.zbds.top/logo/TVBS亚洲.png" group-title="港澳台",TVBS亚洲
 http://38.64.72.148/hls/modn/list/4005/chunklist0.m3u8
-#EXTINF:-1 tvg-id="TVBS新闻" tvg-logo="https://tb.zbds.top/logo/TVBS新闻.png" group-title="港澳台",TVBS新闻
-https://hrtv.118138.xyz/hr/VFZCU-aWsOmXuw.m3u8
+#EXTINF:-1 tvg-id="TVBS亚洲" tvg-logo="https://tb.zbds.top/logo/TVBS亚洲.png" group-title="港澳台",TVBS亚洲
+https://hrtv.118138.xyz/hr/VFZCUw.m3u8
 #EXTINF:-1 tvg-id="TVB新闻台" tvg-logo="https://tb.zbds.top/logo/无线新闻.png" group-title="港澳台",TVB新闻台
 https://hrtv.118138.xyz/hr/VFZC5paw6Ze75Y-w.m3u8
-#EXTINF:-1 tvg-id="VIUTV" tvg-logo="https://tb.zbds.top/logo/viutv.png" group-title="港澳台",ViuTV
-https://hrtv.118138.xyz/hr/VklVVFY.m3u8
 #EXTINF:-1 tvg-id="东森新闻" tvg-logo="https://tb.zbds.top/logo/东森新闻.png" group-title="港澳台",东森新闻
 https://hrtv.118138.xyz/hr/5Lic5qOu5paw6Ze7.m3u8
 #EXTINF:-1 tvg-id="东森电影" tvg-logo="https://tb.zbds.top/logo/东森电影.png" group-title="港澳台",东森电影
 https://hrtv.118138.xyz/hr/5Lic5qOu55S15b2x.m3u8
 #EXTINF:-1 tvg-id="中天新闻" tvg-logo="https://tb.zbds.top/logo/中天新闻.png" group-title="港澳台",中天新闻
 https://hrtv.118138.xyz/hr/5Lit5aSp5paw6Ze7.m3u8
+#EXTINF:-1 tvg-id="华视新闻" tvg-logo="https://tb.zbds.top/logo/华视新闻.png" group-title="港澳台",华视新闻
+https://hrtv.118138.xyz/hr/5Y2O6KeG5paw6Ze7.m3u8
+#EXTINF:-1 tvg-id="壹电视" tvg-logo="https://tb.zbds.top/logo/壹电视新闻.png" group-title="港澳台",壹电视
+https://hrtv.118138.xyz/hr/5aO555S16KeG.m3u8
 #EXTINF:-1 tvg-id="美亚电影台" tvg-logo="https://tb.zbds.top/logo/美亚电影台.png" group-title="港澳台",美亚电影台
 https://hrtv.118138.xyz/hr/576O5Lqe6Zu75b2x5Y-w.m3u8
 #EXTINF:-1 tvg-id="Mnews" tvg-logo="https://tb.zbds.top/logo/镜新闻.png" group-title="港澳台",镜新闻
