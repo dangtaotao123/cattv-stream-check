@@ -517,10 +517,12 @@ class ArchiveHistory(unittest.TestCase):
             {"name": "A（备用）", "status": "PASS", "fingerprint": "x"},
             {"name": "B", "status": "FAIL", "fingerprint": ""},
             {"name": "C", "status": "PARTIAL", "fingerprint": "", "channel_switch": "yes"},
+            {"name": "D", "status": "SUSPECT", "fingerprint": "", "suspect_count": "1"},
         ]
         with path.open("w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=[
-                "name", "status", "fingerprint", "cross_channel", "channel_switch"])
+                "name", "status", "fingerprint", "cross_channel", "channel_switch",
+                "suspect_count"])
             w.writeheader()
             w.writerows(rows)
 
@@ -545,9 +547,11 @@ class ArchiveHistory(unittest.TestCase):
                 encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(lines), 1)
             rec = json.loads(lines[0])
-            self.assertEqual((rec["total"], rec["pass"], rec["partial"], rec["fail"]),
-                             (4, 2, 1, 1))
+            self.assertEqual((rec["total"], rec["pass"], rec["suspect"],
+                               rec["partial"], rec["fail"]),
+                             (5, 2, 1, 1, 1))
             self.assertEqual(rec["unreliable"], 0)
+            self.assertEqual(rec["suspect_names"], ["D"])
             self.assertEqual(rec["cross_channel_names"], ["A"])
             self.assertEqual(rec["channel_switch_names"], ["C"])
             self.assertEqual(rec["failed"], ["B"])
