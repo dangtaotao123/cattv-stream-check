@@ -55,11 +55,17 @@ FIELDS = [
     "requests", "elapsed_ms", "detail",
     "endpoint_key", "url_fingerprint", "fingerprint", "fp_shared_count",
     "fp_suspect", "unreliable_reason", "url",
-    "excluded", "exclude_reason",
+    "excluded", "exclude_reason", "suspect_state", "suspect_count",
+    "suspect_first_seen", "suspect_last_seen", "cross_channel",
+    "channel_switch", "kept_manual",
 ]
 
 # 判「不可信」时，组内 media sequence 相差不超过这么多，说明是同一路流在扇出。
 FANOUT_SEQ_SPREAD = 5
+
+# 单次检测先记录 SUSPECT；同一 URL 指纹在连续两轮仍命中，才降级为 UNRELIABLE。
+SUSPECT_REQUIRED_RUNS = 2
+SUSPECT_STATE_VERSION = 1
 
 # 订阅清单的分组顺序：播放器按 group-title 分段显示，这里定死顺序，
 # 免得新加的源插到哪算哪、同一个分组被拆成好几段。
@@ -794,14 +800,93 @@ def annotate_fingerprints(results: list[dict]) -> tuple[dict[str, list[str]], se
     return collisions, suspect
 
 
-def mark_unreliable(results: list[dict], keep: set[str] | None = None) -> int:
+def suspect_reasons(row: dict) -> tuple[list[str], bool, bool]:
+    """返回本轮可复核的串台/跳台线索，以及两个硬证据标记。"""
+    reasons: list[str] = []
+    cross_channel = False
+    channel_switch = False
+    if row.get("fp_suspect") == "yes" and row.get("_fp_same_host_conflict"):
+        spread = row.get("_fp_seq_spread")
+        if isinstance(spread, int) and 0 <= spread <= FANOUT_SEQ_SPREAD:
+            cross_channel = True
+            reasons.append(
+                f"同一主机把同一路流喂给多个频道名（首片相同、序号差 {spread}）")
+    if row.get("stream_switch") == "yes":
+        try:
+            delta_val = int(row.get("seq_delta")) if row.get("seq_delta") not in (None, "") else None
+        except (TypeError, ValueError):
+            delta_val = None
+        # 只有序号倒退才算「换了一路上游」：分片目录按小时轮换、序号正常往前走的
+        # 情况会误伤好源，那种只留 stream_switch=yes 当线索，不降级。
+        if delta_val is not None and delta_val < 0:
+            channel_switch = True
+            reasons.append(f"间隔采样发现上游切换（序号倒退 {delta_val}），播放中会跳台")
+    return reasons, cross_channel, channel_switch
+
+
+def load_suspect_state(path: Path | None) -> dict:
+    """读取跨天 SUSPECT 累计状态；文件损坏时从空状态开始，不阻断检测。"""
+    if not path or not path.exists():
+        return {"version": SUSPECT_STATE_VERSION, "sources": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"version": SUSPECT_STATE_VERSION, "sources": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
+        return {"version": SUSPECT_STATE_VERSION, "sources": {}}
+    data["version"] = SUSPECT_STATE_VERSION
+    return data
+
+
+def save_suspect_state(path: Path | None, state: dict) -> None:
+    if not path:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def update_suspect_state(results: list[dict], state: dict, today: str) -> dict:
+    """按 URL 指纹累计连续命中轮次；本轮未命中的旧记录清零。
+
+    只有 PASS 且命中硬证据的源才进入累计。FAIL/PARTIAL 不代表串台消失，
+    因此不在这里清除历史；只有重新 PASS 且无嫌疑时才重置。
+    """
+    sources = state.setdefault("sources", {})
+    for r in results:
+        fp = r.get("url_fingerprint") or ""
+        if not fp or r.get("status") != "PASS":
+            continue
+        reasons, cross, switch = suspect_reasons(r)
+        if not reasons:
+            sources.pop(fp, None)
+            continue
+        old = sources.get(fp) if isinstance(sources.get(fp), dict) else {}
+        # 同一天重跑只覆盖当天记录，不重复累计；跨天再次命中才 +1。
+        if old.get("last_seen") == today:
+            count = int(old.get("count") or 1)
+        else:
+            count = int(old.get("count") or 0) + 1
+        first_seen = old.get("first_seen") or today
+        sources[fp] = {
+            "count": count,
+            "first_seen": first_seen,
+            "last_seen": today,
+            "channel_key": r.get("channel_key") or r.get("name") or "",
+            "name": r.get("name") or "",
+            "cross_channel": bool(old.get("cross_channel")) or cross,
+            "channel_switch": bool(old.get("channel_switch")) or switch,
+            "reasons": reasons,
+        }
+    state["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    return state
+
+
+def mark_unreliable(results: list[dict], keep: set[str] | None = None,
+                    state: dict | None = None) -> int:
     """PASS 只证明『当前网络取得到』，不证明『这就是这个频道』。
 
-    这里把两类「取得到但不能用」的源降级成 UNRELIABLE，任一命中即降级：
-
-    * 一址多名：**同一台主机**把首片完全相同的流喂给不同频道，且组内 media sequence
-      几乎一致——这是同一路流扇出的硬证据（不同主机的同名双语条目不算）。
-    * 换源：间隔采样发现 media sequence 倒退，说明上游被换掉了，播着播着会跳台。
+    单次命中先标 SUSPECT；同一 URL 指纹连续达到阈值后才降级为 UNRELIABLE。
+    这样可以避免把源站短暂扇出、采样窗口错位或目录轮换误判成永久错台。
 
     UNRELIABLE 不进 live.checked.m3u / live.channels.m3u / live.lines.txt，
     也不计入 PASS 数，避免把「能下载」错当成「能看」。
@@ -811,34 +896,49 @@ def mark_unreliable(results: list[dict], keep: set[str] | None = None) -> int:
     注意只覆盖 UNRELIABLE，连不上的 FAIL 依然不发布。
     """
     keep = keep or set()
+    state = state or {"sources": {}}
+    sources = state.setdefault("sources", {})
     marked = 0
     for r in results:
         r.setdefault("unreliable_reason", "")
+        r.setdefault("suspect_state", "")
+        r.setdefault("suspect_count", "")
+        r.setdefault("suspect_first_seen", "")
+        r.setdefault("suspect_last_seen", "")
+        r.setdefault("cross_channel", "")
+        r.setdefault("channel_switch", "")
+        r.setdefault("kept_manual", "")
         if r.get("status") != "PASS":
             continue
-        reasons: list[str] = []
-        if r.get("fp_suspect") == "yes" and r.get("_fp_same_host_conflict"):
-            spread = r.get("_fp_seq_spread")
-            if isinstance(spread, int) and 0 <= spread <= FANOUT_SEQ_SPREAD:
-                reasons.append(
-                    f"同一主机把同一路流喂给多个频道名（首片相同、序号差 {spread}）")
-        if r.get("stream_switch") == "yes":
-            delta = r.get("seq_delta")
-            try:
-                delta_val = int(delta) if delta not in (None, "") else None
-            except (TypeError, ValueError):
-                delta_val = None
-            # 只有序号倒退才算「换了一路上游」：分片目录按小时轮换、序号正常往前走的
-            # 情况会误伤好源，那种只留 stream_switch=yes 当线索，不降级。
-            if delta_val is not None and delta_val < 0:
-                reasons.append(f"间隔采样发现上游切换（序号倒退 {delta_val}），播放中会跳台")
+        reasons, cross, switch = suspect_reasons(r)
         if not reasons:
             continue
+        fp = r.get("url_fingerprint") or ""
+        # 计数由 update_suspect_state() 写入。直接调用 mark_unreliable()
+        # 且没有历史状态时，只按首次命中处理。
+        entry = sources.get(fp) if isinstance(sources.get(fp), dict) else {}
+        count = int(entry.get("count") or 0)
+        if count == 0:
+            count = 1
+        r["suspect_state"] = "UNRELIABLE" if count >= SUSPECT_REQUIRED_RUNS else "SUSPECT"
+        r["suspect_count"] = str(count)
+        r["suspect_first_seen"] = entry.get("first_seen") or ""
+        r["suspect_last_seen"] = entry.get("last_seen") or ""
+        r["cross_channel"] = "yes" if cross else ""
+        r["channel_switch"] = "yes" if switch else ""
         reason = "；".join(reasons)
         key = (r.get("channel_key") or r.get("name") or "").strip()
         if key in keep:
             # 人工白名单：判据留着，但不剔除，照常发布。
+            r["kept_manual"] = "yes"
             r["unreliable_reason"] = f"人工保留（{reason}）"
+            continue
+        if count < SUSPECT_REQUIRED_RUNS:
+            r["unreliable_reason"] = (
+                f"疑似串台/跳台，连续第 {count} 轮命中，暂不发布为 PASS；"
+                f"达到 {SUSPECT_REQUIRED_RUNS} 轮后隔离：{reason}"
+            )
+            r["status"] = "SUSPECT"
             continue
         r["status"] = "UNRELIABLE"
         r["unreliable_reason"] = reason
@@ -909,14 +1009,18 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
                   args: argparse.Namespace) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
     collisions, suspect = annotate_fingerprints(results)
-    unreliable = mark_unreliable(results, getattr(args, "keep_keys", None))
+    state = getattr(args, "suspect_state", None) or {"sources": {}}
+    today = getattr(args, "today", time.strftime("%Y-%m-%d"))
+    update_suspect_state(results, state, today)
+    unreliable = mark_unreliable(results, getattr(args, "keep_keys", None), state)
+    save_suspect_state(getattr(args, "suspect_state_path", None), state)
     with (outdir / "status.csv").open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(results)
 
     counts = {s: sum(1 for r in results if r["status"] == s)
-              for s in ("PASS", "UNRELIABLE", "PARTIAL", "FAIL")}
+              for s in ("PASS", "SUSPECT", "UNRELIABLE", "PARTIAL", "FAIL")}
     excluded = [r for r in results if r.get("excluded") == "yes"]
 
     m3u_lines, txt_lines, channel_count = merge_channels(results, entries)
@@ -929,14 +1033,15 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
     for r in results:
         bucket = groups.setdefault(
             r["group"] or "(未分组)",
-            {"PASS": 0, "UNRELIABLE": 0, "PARTIAL": 0, "FAIL": 0})
+            {"PASS": 0, "SUSPECT": 0, "UNRELIABLE": 0, "PARTIAL": 0, "FAIL": 0})
         bucket[r["status"]] += 1
 
     lines = [
         f"输入清单：{args.playlist}",
         f"总条目：{len(results)}",
         f"PASS（起播链路完整）：{counts['PASS']}",
-        f"UNRELIABLE（链路通但内容不可信，不进订阅清单）：{counts['UNRELIABLE']}",
+        f"SUSPECT（单次命中串台/跳台线索，待连续复现）：{counts['SUSPECT']}",
+        f"UNRELIABLE（连续复现或人工确认，不进订阅清单）：{counts['UNRELIABLE']}",
         f"PARTIAL（清单可达但有一步没验证成功）：{counts['PARTIAL']}",
         f"FAIL（清单本身取不到）：{counts['FAIL']}",
         f"手动排除（仍检测、不进订阅）：{len(excluded)}",
@@ -947,7 +1052,7 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
     for r in results:
         bucket = schemes.setdefault(
             r["scheme"] or "(未知)",
-            {"PASS": 0, "UNRELIABLE": 0, "PARTIAL": 0, "FAIL": 0})
+            {"PASS": 0, "SUSPECT": 0, "UNRELIABLE": 0, "PARTIAL": 0, "FAIL": 0})
         bucket[r["status"]] += 1
     lines.append("按协议：")
     for scheme in sorted(schemes):
@@ -983,6 +1088,7 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
         "",
         "解读提示：",
         "* PASS 只证明『当前网络能取到清单与分片』，不代表画质、稳定性、地区可用性或频道身份。",
+        "* SUSPECT 是单次命中串台/跳台线索；同一 URL 指纹连续两轮复现后才隔离为 UNRELIABLE。",
         "* UNRELIABLE 是『取得到但不能信』：不同频道扇出同一路流，或采样期间上游换掉。",
         "  这类源不会写进 live.checked.m3u / live.channels.m3u / live.lines.txt。",
         "* 手动排除（黑名单/暂停）仍会检测并留在 status.csv，只是不进订阅；恢复后删对应规则即可。",
@@ -999,7 +1105,7 @@ def write_reports(results: list[dict], entries: list[Entry], outdir: Path,
     with checked.open("w", encoding="utf-8", newline="\n") as f:
         f.write("#EXTM3U\n")
         for entry, result in zip(entries, results):
-            if result["status"] != "PASS" or result.get("excluded") == "yes":
+            if result["status"] not in ("PASS",) or result.get("excluded") == "yes":
                 continue
             f.write(entry.extinf + "\n")
             for opt in entry.opts:
@@ -1045,6 +1151,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="人工暂停发布名单（默认读 paused.txt）")
     ap.add_argument("--keep", type=Path, default=None,
                     help="人工确认保留名单：判成 UNRELIABLE 也照常发布（默认读 keep.txt）")
+    ap.add_argument("--suspect-state", type=Path, default=None,
+                    help="跨轮 SUSPECT 累计状态（默认输出目录 suspect-state.json）")
+    ap.add_argument("--today", default=None, help="本次检测日期，默认取本地日期")
     args = ap.parse_args(argv)
 
     def sidecar(arg: Path | None, filename: str) -> Path | None:
@@ -1060,6 +1169,13 @@ def main(argv: list[str] | None = None) -> int:
     # 人工确认保留：名单里写的是频道名，比对时用归并后的 channel_key。
     keep_rules = load_exclusions(sidecar(args.keep, "keep.txt"))
     args.keep_keys = {channel_key(n, args.aliases) for n in keep_rules.names}
+    args.today = args.today or time.strftime("%Y-%m-%d")
+    if args.suspect_state:
+        args.suspect_state_path = args.suspect_state
+    else:
+        # 默认放输出目录；GitHub Actions 会显式指定 history/suspect-state.json。
+        args.suspect_state_path = args.outdir / "suspect-state.json"
+    args.suspect_state = load_suspect_state(args.suspect_state_path)
 
     entries = parse_playlist(args.playlist)
     if not entries:

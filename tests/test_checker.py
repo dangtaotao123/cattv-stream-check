@@ -182,7 +182,7 @@ class CheckerBehaviour(unittest.TestCase):
         summary = (self.out / "summary.txt").read_text(encoding="utf-8")
         total = len(self.rows)
         self.assertIn(f"总条目：{total}", summary)
-        for status in ("PASS", "UNRELIABLE", "PARTIAL", "FAIL"):
+        for status in ("PASS", "SUSPECT", "UNRELIABLE", "PARTIAL", "FAIL"):
             counted = sum(r["status"] == status for r in self.rows)
             self.assertIn(f"：{counted}", summary)
 
@@ -194,17 +194,35 @@ class CheckerBehaviour(unittest.TestCase):
         for col in ("fp_shared_count", "fp_suspect", "unreliable_reason"):
             self.assertIn(col, self.rows[0].keys())
 
-    def test_two_names_on_one_stream_are_marked_unreliable(self):
-        """两个不同频道名取到同一段 /dup.m3u8：链路全通，但不能当可用源。"""
+    def test_two_names_on_one_stream_are_first_suspect_then_unreliable(self):
+        """两个不同频道名取到同一段 /dup.m3u8：首轮 SUSPECT，连续复现后隔离。"""
         row = self.by_name["串流频道A"][0]
-        self.assertEqual(row["status"], "UNRELIABLE", row["detail"])
+        self.assertEqual(row["status"], "SUSPECT", row["detail"])
+        self.assertEqual(row["suspect_count"], "1")
         self.assertGreaterEqual(int(row["fp_shared_count"]), 2)
         self.assertEqual(row["fp_suspect"], "yes")
         self.assertIn("同一路流", row["unreliable_reason"])
-        self.assertEqual(self.by_name["串流频道B"][0]["status"], "UNRELIABLE")
+        self.assertEqual(self.by_name["串流频道B"][0]["status"], "SUSPECT")
         summary = (self.out / "summary.txt").read_text(encoding="utf-8")
         self.assertIn("不同频道名却吐同一段内容", summary)
-        self.assertIn("被判 UNRELIABLE", summary)
+        self.assertIn("SUSPECT", summary)
+
+        state_path = self.out / "suspect-state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        fp = row["url_fingerprint"]
+        self.assertEqual(state["sources"][fp]["count"], 1)
+
+        second = run_checker(
+            str(self.playlist), "--outdir", str(self.out / "second"),
+            "--timeout", "5", "--retries", "0",
+            "--suspect-state", str(state_path), "--today", "2027-01-02")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        with (self.out / "second" / "status.csv").open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        second_a = next(r for r in rows if r["name"] == "串流频道A")
+        self.assertEqual(second_a["status"], "UNRELIABLE")
+        self.assertEqual(second_a["suspect_count"], "2")
+        self.assertIn("同一路流", second_a["unreliable_reason"])
 
     # -- cli extras -------------------------------------------------------- #
     def test_limit_option(self):
@@ -316,17 +334,31 @@ class UnreliableMarking(unittest.TestCase):
         self.assertEqual([r["status"] for r in rows], ["PASS", "PASS"])
         self.assertEqual(rows[0]["unreliable_reason"], "")
 
-    def test_fanout_with_close_sequence_is_unreliable(self):
-        """一台机器用同一路流喂多个频道名：同主机 + 序号几乎一致，就是扇出的硬证据。"""
-        rows = self._mark([
+    def test_fanout_with_close_sequence_needs_two_runs(self):
+        """一台机器用同一路流喂多个频道名：首轮 SUSPECT，连续第二轮才隔离。"""
+        rows = [
             {"name": "江西卫视", "status": "PASS", "fingerprint": "bb", "media_seq": 35189,
-             "endpoint_key": "http://h1/gslb/zbdq5.m3u8"},
+             "url_fingerprint": "fp-jx", "endpoint_key": "http://h1/gslb/zbdq5.m3u8"},
             {"name": "四川卫视", "status": "PASS", "fingerprint": "bb", "media_seq": 35190,
-             "endpoint_key": "http://h1/gslb/zbdq5.m3u8?id=sc"},
-        ])
-        self.assertEqual([r["status"] for r in rows], ["UNRELIABLE", "UNRELIABLE"])
+             "url_fingerprint": "fp-sc", "endpoint_key": "http://h1/gslb/zbdq5.m3u8?id=sc"},
+        ]
+        self.checker.annotate_fingerprints(rows)
+        state = {"sources": {}}
+        self.checker.update_suspect_state(rows, state, "2027-01-01")
+        self.checker.mark_unreliable(rows, set(), state)
+        self.assertEqual([r["status"] for r in rows], ["SUSPECT", "SUSPECT"])
+        self.assertEqual(rows[0]["suspect_count"], "1")
         self.assertIn("序号差 1", rows[0]["unreliable_reason"])
         self.assertIn("同一路流", rows[0]["unreliable_reason"])
+
+        # 第二天是新一轮检测，需要重新生成指纹冲突标记。
+        for row in rows:
+            row["status"] = "PASS"
+        self.checker.annotate_fingerprints(rows)
+        self.checker.update_suspect_state(rows, state, "2027-01-02")
+        self.checker.mark_unreliable(rows, set(), state)
+        self.assertEqual([r["status"] for r in rows], ["UNRELIABLE", "UNRELIABLE"])
+        self.assertEqual(rows[0]["suspect_count"], "2")
 
     def test_fanout_far_apart_sequence_is_not_unreliable(self):
         """首片撞了但进度差很远：多半只是同一个开场画面，降级过头会误杀好源。"""
@@ -362,15 +394,26 @@ class UnreliableMarking(unittest.TestCase):
         self.assertEqual([r["status"] for r in rows], ["PASS", "PASS"])
         self.assertEqual(rows[0]["fp_suspect"], "")
 
-    def test_upstream_switch_is_unreliable(self):
-        """间隔采样发现序号倒退 = 换了上游，播着播着跳台，不能当稳定源。"""
-        rows = self._mark([
+    def test_upstream_switch_needs_two_runs(self):
+        """序号倒退首轮 SUSPECT，连续复现后才隔离。"""
+        rows = [
             {"name": "延边卫视", "status": "PASS", "fingerprint": "dd", "media_seq": 785597,
-             "stream_switch": "yes", "seq_delta": -3},
-        ])
-        self.assertEqual(rows[0]["status"], "UNRELIABLE")
+             "url_fingerprint": "fp-yb", "stream_switch": "yes", "seq_delta": -3},
+        ]
+        self.checker.annotate_fingerprints(rows)
+        state = {"sources": {}}
+        self.checker.update_suspect_state(rows, state, "2027-01-01")
+        self.checker.mark_unreliable(rows, set(), state)
+        self.assertEqual(rows[0]["status"], "SUSPECT")
+        self.assertEqual(rows[0]["suspect_count"], "1")
         self.assertIn("上游切换", rows[0]["unreliable_reason"])
         self.assertIn("跳台", rows[0]["unreliable_reason"])
+
+        rows[0]["status"] = "PASS"
+        self.checker.update_suspect_state(rows, state, "2027-01-02")
+        self.checker.mark_unreliable(rows, set(), state)
+        self.assertEqual(rows[0]["status"], "UNRELIABLE")
+        self.assertEqual(rows[0]["suspect_count"], "2")
 
     def test_directory_rotation_with_forward_sequence_stays_pass(self):
         """目录按小时轮换、序号正常往前走，是好源，不能误降级。"""
@@ -428,10 +471,13 @@ class UnreliableMarking(unittest.TestCase):
     def test_keep_list_publishes_flagged_channel(self):
         """人工确认保留的频道：判据记账但不剔除，照常发布。"""
         row = {"name": "CCTV-8 电视剧", "channel_key": "CCTV-8 电视剧", "status": "PASS",
-               "fp_suspect": "yes", "_fp_same_host_conflict": True, "_fp_seq_spread": 2}
-        marked = self.checker.mark_unreliable([row], {"CCTV-8 电视剧"})
+               "url_fingerprint": "fp-cctv8", "fp_suspect": "yes",
+               "_fp_same_host_conflict": True, "_fp_seq_spread": 2}
+        state = {"sources": {"fp-cctv8": {"count": 2}}}
+        marked = self.checker.mark_unreliable([row], {"CCTV-8 电视剧"}, state)
         self.assertEqual(marked, 0)
         self.assertEqual(row["status"], "PASS")
+        self.assertEqual(row["kept_manual"], "yes")
         self.assertIn("人工保留", row["unreliable_reason"])
         self.assertIn("同一主机", row["unreliable_reason"])
 
@@ -441,13 +487,24 @@ class UnreliableMarking(unittest.TestCase):
         self.checker.mark_unreliable([row], {"东方卫视"})
         self.assertEqual(row["status"], "FAIL")
 
-    def test_channel_outside_keep_list_is_still_downgraded(self):
-        """不在白名单里的频道，命中判据仍降级成 UNRELIABLE。"""
+    def test_channel_outside_keep_list_needs_two_runs(self):
+        """不在白名单里的频道，首轮 SUSPECT，连续两轮后隔离。"""
         row = {"name": "某台", "channel_key": "某台", "status": "PASS",
-               "fp_suspect": "yes", "_fp_same_host_conflict": True, "_fp_seq_spread": 1}
-        marked = self.checker.mark_unreliable([row], {"CCTV-8 电视剧"})
+               "url_fingerprint": "fp-other", "fp_suspect": "yes",
+               "_fp_same_host_conflict": True, "_fp_seq_spread": 1}
+        state = {"sources": {}}
+        self.checker.update_suspect_state([row], state, "2027-01-01")
+        marked = self.checker.mark_unreliable([row], {"CCTV-8 电视剧"}, state)
+        self.assertEqual(marked, 0)
+        self.assertEqual(row["status"], "SUSPECT")
+        self.assertEqual(row["suspect_count"], "1")
+
+        row["status"] = "PASS"
+        self.checker.update_suspect_state([row], state, "2027-01-02")
+        marked = self.checker.mark_unreliable([row], {"CCTV-8 电视剧"}, state)
         self.assertEqual(marked, 1)
         self.assertEqual(row["status"], "UNRELIABLE")
+        self.assertEqual(row["suspect_count"], "2")
 
 
 class ArchiveHistory(unittest.TestCase):
@@ -456,13 +513,14 @@ class ArchiveHistory(unittest.TestCase):
     @staticmethod
     def _csv(path: Path) -> None:
         rows = [
-            {"name": "A", "status": "PASS", "fingerprint": "x"},
+            {"name": "A", "status": "PASS", "fingerprint": "x", "cross_channel": "yes"},
             {"name": "A（备用）", "status": "PASS", "fingerprint": "x"},
             {"name": "B", "status": "FAIL", "fingerprint": ""},
-            {"name": "C", "status": "PARTIAL", "fingerprint": ""},
+            {"name": "C", "status": "PARTIAL", "fingerprint": "", "channel_switch": "yes"},
         ]
         with path.open("w", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=["name", "status", "fingerprint"])
+            w = csv.DictWriter(f, fieldnames=[
+                "name", "status", "fingerprint", "cross_channel", "channel_switch"])
             w.writeheader()
             w.writerows(rows)
 
@@ -490,6 +548,8 @@ class ArchiveHistory(unittest.TestCase):
             self.assertEqual((rec["total"], rec["pass"], rec["partial"], rec["fail"]),
                              (4, 2, 1, 1))
             self.assertEqual(rec["unreliable"], 0)
+            self.assertEqual(rec["cross_channel_names"], ["A"])
+            self.assertEqual(rec["channel_switch_names"], ["C"])
             self.assertEqual(rec["failed"], ["B"])
             self.assertEqual(rec["shared_fp_groups"], 1)
             self.assertEqual(rec["suspect_fp_groups"], 0)  # A 与 A（备用）是同频道

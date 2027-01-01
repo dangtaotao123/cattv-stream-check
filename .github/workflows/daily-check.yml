@@ -32,7 +32,7 @@ jobs:
         run: |
           python scripts/checker.py live/live.m3u \
             --outdir reports --timeout 8 --workers 8 --segments 2 --retries 1 \
-            --continuity-gap 30
+            --continuity-gap 30 --suspect-state history/suspect-state.json
 
       - name: Archive history line
         run: python scripts/archive_history.py reports/status.csv --history-dir history
@@ -65,7 +65,7 @@ jobs:
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add history live/live.checked.m3u live/live.channels.m3u live/live.lines.txt
+          git add history/suspect-state.json history live/live.checked.m3u live/live.channels.m3u live/live.lines.txt
           if git diff --staged --quiet; then
             echo "历史与订阅清单都无变化，跳过提交"
           else

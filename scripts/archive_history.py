@@ -31,6 +31,14 @@ def build_record(csv_path: Path, day: str) -> dict:
     partial = [r["name"] for r in rows if (r.get("status") or "").upper() == "PARTIAL"]
     unreliable = [r["name"] for r in rows
                   if (r.get("status") or "").upper() == "UNRELIABLE"]
+    suspect = [r["name"] for r in rows
+               if (r.get("status") or "").upper() == "SUSPECT"]
+    cross_channel = [r["name"] for r in rows
+                     if (r.get("cross_channel") or "").lower() == "yes"]
+    channel_switch = [r["name"] for r in rows
+                      if (r.get("channel_switch") or "").lower() == "yes"]
+    kept_manual = [r["name"] for r in rows
+                   if (r.get("kept_manual") or "").lower() == "yes"]
 
     fps: dict[str, set[str]] = {}
     for r in rows:
@@ -45,12 +53,17 @@ def build_record(csv_path: Path, day: str) -> dict:
         "date": day,
         "total": len(rows),
         "pass": status.get("PASS", 0),
+        "suspect": status.get("SUSPECT", 0),
         "unreliable": status.get("UNRELIABLE", 0),
         "partial": status.get("PARTIAL", 0),
         "fail": status.get("FAIL", 0),
         "failed": failed,
         "partial_names": partial,
+        "suspect_names": suspect,
         "unreliable_names": unreliable,
+        "cross_channel_names": cross_channel,
+        "channel_switch_names": channel_switch,
+        "kept_manual_names": kept_manual,
         "shared_fp_groups": len(shared),
         "suspect_fp_groups": len(suspect),
     }
@@ -90,8 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     record = build_record(args.status_csv, day)
     path = append_record(record, args.history_dir)
     print(f"{path} <- {record['date']} PASS={record['pass']} "
-          f"UNRELIABLE={record['unreliable']} PARTIAL={record['partial']} "
-          f"FAIL={record['fail']}")
+          f"SUSPECT={record['suspect']} UNRELIABLE={record['unreliable']} "
+          f"PARTIAL={record['partial']} FAIL={record['fail']}")
     return 0
 
 
